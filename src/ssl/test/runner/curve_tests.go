@@ -34,6 +34,8 @@ var testCurves = []struct {
 
 const bogusCurve = 0x1234
 
+const curveEqualPreferenceWithNextFlag = 0x01
+
 func isPqGroup(r CurveID) bool {
 	return r == CurveX25519Kyber768 || isMLKEMGroup(r)
 }
@@ -59,6 +61,8 @@ func addCurveTests() {
 		TLS_AES_256_GCM_SHA384,
 	}
 
+	// Not all curves are enabled by default, so these tests explicitly enable
+	// the curve under test in the shim.
 	for _, curve := range testCurves {
 		for _, ver := range tlsVersions {
 			if isPqGroup(curve.id) && ver.version < VersionTLS13 {
@@ -77,7 +81,7 @@ func addCurveTests() {
 					},
 					flags: append(
 						[]string{"-expect-curve-id", strconv.Itoa(int(curve.id))},
-						flagInts("-curves", shimConfig.AllCurves)...,
+						flagCurves("-curves", []CurveID{curve.id})...,
 					),
 					expectations: connectionExpectations{
 						curveID: curve.id,
@@ -104,7 +108,7 @@ func addCurveTests() {
 							TruncateKeyShare: true,
 						},
 					},
-					flags:              flagInts("-curves", shimConfig.AllCurves),
+					flags:              flagCurves("-curves", []CurveID{curve.id}),
 					shouldFail:         true,
 					expectedError:      ":BAD_ECPOINT:",
 					expectedLocalError: badKeyShareLocalError,
@@ -121,7 +125,7 @@ func addCurveTests() {
 							PadKeyShare: true,
 						},
 					},
-					flags:              flagInts("-curves", shimConfig.AllCurves),
+					flags:              flagCurves("-curves", []CurveID{curve.id}),
 					shouldFail:         true,
 					expectedError:      ":BAD_ECPOINT:",
 					expectedLocalError: badKeyShareLocalError,
@@ -139,7 +143,7 @@ func addCurveTests() {
 								SendCompressedCoordinates: true,
 							},
 						},
-						flags:              flagInts("-curves", shimConfig.AllCurves),
+						flags:              flagCurves("-curves", []CurveID{curve.id}),
 						shouldFail:         true,
 						expectedError:      ":BAD_ECPOINT:",
 						expectedLocalError: badKeyShareLocalError,
@@ -155,7 +159,7 @@ func addCurveTests() {
 								ECDHPointNotOnCurve: true,
 							},
 						},
-						flags:              flagInts("-curves", shimConfig.AllCurves),
+						flags:              flagCurves("-curves", []CurveID{curve.id}),
 						shouldFail:         true,
 						expectedError:      ":BAD_ECPOINT:",
 						expectedLocalError: badKeyShareLocalError,
@@ -175,7 +179,7 @@ func addCurveTests() {
 								SetX25519HighBit: true,
 							},
 						},
-						flags: flagInts("-curves", shimConfig.AllCurves),
+						flags: flagCurves("-curves", []CurveID{curve.id}),
 						expectations: connectionExpectations{
 							curveID: curve.id,
 						},
@@ -193,7 +197,7 @@ func addCurveTests() {
 								LowOrderX25519Point: true,
 							},
 						},
-						flags:              flagInts("-curves", shimConfig.AllCurves),
+						flags:              flagCurves("-curves", []CurveID{curve.id}),
 						shouldFail:         true,
 						expectedError:      ":BAD_ECPOINT:",
 						expectedLocalError: badKeyShareLocalError,
@@ -212,7 +216,7 @@ func addCurveTests() {
 								MLKEMEncapKeyNotReduced: true,
 							},
 						},
-						flags:              flagInts("-curves", shimConfig.AllCurves),
+						flags:              flagCurves("-curves", []CurveID{curve.id}),
 						shouldFail:         true,
 						expectedError:      ":BAD_ECPOINT:",
 						expectedLocalError: badKeyShareLocalError,
@@ -269,6 +273,7 @@ func addCurveTests() {
 		},
 		shouldFail:    true,
 		expectedError: ":NO_SHARED_GROUP:",
+		expectedLocalError: "remote error: missing extension",
 	})
 
 	// The server must fall back to another cipher when there are no
@@ -368,7 +373,7 @@ func addCurveTests() {
 		resumeSession: true,
 	})
 
-	// TLS 1.3 allows resuming at a differet curve. If this happens, the new
+	// TLS 1.3 allows resuming at a different curve. If this happens, the new
 	// one should be reported.
 	testCases = append(testCases, testCase{
 		name: "CurveID-Resume-Client-TLS13",
@@ -759,5 +764,26 @@ func addCurveTests() {
 			CurvePreferences: []CurveID{CurveP384},
 		},
 		shimCertificate: &ecdsaP256Certificate,
+	})
+
+	testCases = append(testCases, testCase{
+		testType: serverTest,
+		name:     "CurveTest-Server-EqualPreference-TLS13",
+		config: Config{
+			MinVersion:       VersionTLS13,
+			MaxVersion:       VersionTLS13,
+			CurvePreferences: []CurveID{CurveX25519, CurveMLKEM1024, CurveX25519MLKEM768},
+		},
+		flags: append(append(
+			[]string{
+				// Set the -cipher flag to force SSL_OP_CIPHER_SERVER_PREFERENCE.
+				"-cipher", "ALL:3DES",
+				"-expect-curve-id", strconv.Itoa(int(CurveMLKEM1024))},
+			flagCurves("-curves", []CurveID{CurveX25519MLKEM768, CurveMLKEM1024, CurveX25519})...),
+			flagInts("-curves-flags", []int{curveEqualPreferenceWithNextFlag, 0, 0})...,
+		),
+		expectations: connectionExpectations{
+			curveID: CurveMLKEM1024,
+		},
 	})
 }

@@ -58,7 +58,6 @@ cc_defaults {
     cppflags: [
         "-Wall",
         "-Werror",
-        "-std=c++17",
     ],
 
     // Build BoringSSL and its tests against the same STL.
@@ -76,15 +75,13 @@ cc_defaults {
 
 cc_defaults {
     name: "boringssl_flags_baremetal",
-    cflags: [
-        "-DBORINGSSL_NO_STATIC_INITIALIZER",
-        "-DANDROID_BAREMETAL",
-    ],
+    cflags: ["-DANDROID_BAREMETAL"],
     defaults: [
         "boringssl_flags_common",
         "cc_baremetal_defaults",
     ],
     apex_available: [
+        "com.android.compos",
         "com.android.virt",
     ],
 }
@@ -190,6 +187,7 @@ cc_object {
         "com.android.extservices",
         "com.android.ondevicepersonalization",
         "com.android.resolv",
+        "com.android.tethering",
         "com.android.virt",
         "com.android.wifi",
     ],
@@ -217,6 +215,9 @@ bootstrap_go_package {
     pkgPath: "boringssl.googlesource.com/boringssl.git/util/ar",
     srcs: [
         "src/util/ar/ar.go",
+    ],
+    testData: [
+        "src/util/ar/testdata/**/*",
     ],
     testSrcs: [
         "src/util/ar/ar_test.go",
@@ -294,6 +295,7 @@ cc_library {
         "com.android.extservices",
         "com.android.ondevicepersonalization",
         "com.android.resolv",
+        "com.android.tethering",
         "com.android.virt",
         "com.android.wifi",
     ],
@@ -356,7 +358,6 @@ cc_library_static {
         "//bootable/recovery/updater",
         "//bootable/deprecated-ota/updater",
         "//external/conscrypt",
-        "//external/python/cpython2",
         "//external/rust/android-crates-io/crates/quiche",
         // Strictly, only the *static* toybox for legacy devices should have
         // access to libcrypto_static, but we can't express that.
@@ -374,9 +375,9 @@ cc_library_static {
         "//packages/modules/DnsResolver/tests:__subpackages__",
         "//packages/modules/NeuralNetworks:__subpackages__",
         "//system/core/init",
-        "//system/core/fs_mgr/liblp",
-        "//system/core/fs_mgr/liblp/vts_core",
-        "//system/core/fs_mgr/libsnapshot",
+        "//system/fs/fs_mgr/liblp",
+        "//system/fs/fs_mgr/liblp/vts_core",
+        "//system/fs/fs_mgr/libsnapshot",
         "//system/libvintf/test",
         "//system/security/keystore/tests",
         "//system/security/provisioner",
@@ -414,7 +415,6 @@ cc_library_static {
         "//external/avb:__subpackages__",
         "//external/open-dice",
         "//packages/modules/Virtualization:__subpackages__",
-        "//system/security/diced/open_dice",
     ],
 
     // b/336916369: This library gets linked into a rust rlib.  Disable LTO
@@ -484,9 +484,11 @@ cc_library {
         "//apex_available:platform",
         "com.android.adbd",
         "com.android.bt",
+        "com.android.compos",
         "com.android.configinfrastructure",
         "com.android.conscrypt",
         "com.android.resolv",
+        "com.android.tethering",
         "com.android.virt",
         "com.android.wifi",
     ],
@@ -599,6 +601,7 @@ cc_library_static {
     vendor_available: true,
     srcs: [
         "src/util/fipstools/acvp/modulewrapper/modulewrapper.cc",
+        "src/util/fipstools/acvp/modulewrapper/proto.cc",
     ],
     target: {
         android: {
@@ -772,6 +775,7 @@ rust_bindgen {
     min_sdk_version: "29",
     apex_available: [
         "//apex_available:platform",
+        "com.android.compos",
         "com.android.configinfrastructure",
         "com.android.virt",
     ],
@@ -790,6 +794,7 @@ cc_library_static {
     min_sdk_version: "29",
     apex_available: [
         "//apex_available:platform",
+        "com.android.compos",
         "com.android.configinfrastructure",
         "com.android.virt",
     ],
@@ -813,6 +818,7 @@ rust_bindgen {
         "libssl_baremetal",
     ],
     apex_available: [
+        "com.android.compos",
         "com.android.virt",
     ],
     handle_static_inline: true,
@@ -826,6 +832,7 @@ cc_library_static {
     include_dirs: ["."],
     local_include_dirs: ["include/"],
     apex_available: [
+        "com.android.compos",
         "com.android.virt",
     ],
 
@@ -856,13 +863,19 @@ rust_defaults {
     visibility: [
         "//external/rust/crates/openssl",
         "//external/rust/android-crates-io/crates/tokio-openssl",
+        "//external/rust/android-crates-io/crates/aws-lc-rs",
         "//system/gatekeeper/rust/boringssl",
         "//system/keymint/boringssl",
         "//system/security/prng_seeder",
+        // [POC: vikramgaur@, bug component id: 1424296]
+        "//tools/security/remote_provisioning/hwtrust",
     ],
     srcs: [
         "src/rust/bssl-sys/src/lib.rs",
         ":libbssl_sys_raw",
+    ],
+    rustlibs: [
+        "libbssl_macros",
     ],
     // Because the bindgen bindings are src included,
     // we need to redeclare the staticfns dependency
@@ -888,6 +901,7 @@ rust_library_rlib {
     min_sdk_version: "29",
     apex_available: [
         "//apex_available:platform",
+        "com.android.compos",
         "com.android.configinfrastructure",
         "com.android.virt",
     ],
@@ -919,6 +933,9 @@ rust_library_rlib {
         ":libbssl_sys_src_nostd",
         ":libbssl_sys_raw_nostd",
     ],
+    rlibs: [
+        "libbssl_macros_nostd",
+    ],
     prefer_rlib: true,
     no_stdlibs: true,
     stdlibs: [
@@ -929,6 +946,9 @@ rust_library_rlib {
     // we need to redeclare the staticfns dependency
     whole_static_libs: [
         "libbssl_sys_raw_nostd_staticfns",
+    ],
+    apex_available: [
+        "com.android.compos",
     ],
 }
 
@@ -941,10 +961,29 @@ rust_defaults {
     features: ["std"],
     srcs: ["src/rust/bssl-crypto/src/lib.rs"],
     rustlibs: ["libbssl_sys"],
+    no_std: {
+        features: [],
+        enabled: true,
+    },
 }
 
 rust_library {
     name: "libbssl_crypto",
+    defaults: ["libbssl_crypto_defaults"],
+    host_supported: true,
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.compos",
+        "com.android.virt",
+    ],
+    vendor_available: true,
+    product_available: true,
+}
+
+// TODO: right after this roll, move the downstream crates
+// to use the main `crypto` crate directly.
+rust_library {
+    name: "libbssl_crypto_mlalgs",
     defaults: ["libbssl_crypto_defaults"],
     host_supported: true,
     apex_available: [
@@ -967,4 +1006,44 @@ dirgroup {
     name: "trusty_dirgroup_external_boringssl",
     dirs: ["."],
     visibility: ["//trusty/vendor/google/aosp/scripts"],
+}
+
+
+genrule {
+    name: "libbssl_macros_src_nostd",
+    srcs: ["src/rust/bssl-macros/src/lib.rs"],
+    out: ["lib.rs"],
+    cmd: "(echo '#![no_std]' && cat $(in)) > $(out)",
+}
+
+rust_library_rlib {
+    name: "libbssl_macros",
+    crate_name: "bssl_macros",
+    srcs: ["src/rust/bssl-macros/src/lib.rs"],
+    edition: "2021",
+    host_supported: true,
+    vendor_available: true,
+    product_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "com.android.compos",
+        "com.android.configinfrastructure",
+        "com.android.virt",
+    ],
+}
+
+rust_library_rlib {
+    name: "libbssl_macros_nostd",
+    crate_name: "bssl_macros",
+    srcs: [":libbssl_macros_src_nostd"],
+    edition: "2021",
+    apex_available: [
+        "com.android.compos",
+    ],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
 }

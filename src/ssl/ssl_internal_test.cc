@@ -345,8 +345,6 @@ TEST(SSLAEADContextTest, Lengths) {
   };
 
   struct CipherLengthTest {
-    // |SSL3_CK_*| and |TLS1_CK_*| constants include an extra byte at the front,
-    // so these constants must be masked with 0xffff.
     uint16_t cipher;
     uint16_t version;
     size_t enc_key_len, mac_key_len, fixed_iv_len;
@@ -357,7 +355,7 @@ TEST(SSLAEADContextTest, Lengths) {
   const CipherLengthTest kTests[] = {
       // 20-byte MAC, 8-byte CBC blocks with padding
       {
-          /*cipher=*/SSL3_CK_RSA_DES_192_CBC3_SHA & 0xffff,
+          /*cipher=*/SSL_CIPHER_RSA_WITH_3DES_EDE_CBC_SHA,
           /*version=*/TLS1_2_VERSION,
           /*enc_key_len=*/24,
           /*mac_key_len=*/20,
@@ -377,7 +375,7 @@ TEST(SSLAEADContextTest, Lengths) {
       },
       // 20-byte MAC, 16-byte CBC blocks with padding
       {
-          /*cipher=*/TLS1_CK_RSA_WITH_AES_128_SHA & 0xffff,
+          /*cipher=*/SSL_CIPHER_RSA_WITH_AES_128_CBC_SHA,
           /*version=*/TLS1_2_VERSION,
           /*enc_key_len=*/16,
           /*mac_key_len=*/20,
@@ -397,7 +395,7 @@ TEST(SSLAEADContextTest, Lengths) {
       },
       // 32-byte MAC, 16-byte CBC blocks with padding
       {
-          /*cipher=*/TLS1_CK_ECDHE_RSA_WITH_AES_128_CBC_SHA256 & 0xffff,
+          /*cipher=*/SSL_CIPHER_ECDHE_RSA_WITH_AES_128_CBC_SHA256,
           /*version=*/TLS1_2_VERSION,
           /*enc_key_len=*/16,
           /*mac_key_len=*/32,
@@ -417,7 +415,7 @@ TEST(SSLAEADContextTest, Lengths) {
       },
       // 8-byte explicit IV, 16-byte tag
       {
-          /*cipher=*/TLS1_CK_ECDHE_RSA_WITH_AES_128_GCM_SHA256 & 0xffff,
+          /*cipher=*/SSL_CIPHER_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
           /*version=*/TLS1_2_VERSION,
           /*enc_key_len=*/16,
           /*mac_key_len=*/0,
@@ -441,7 +439,7 @@ TEST(SSLAEADContextTest, Lengths) {
       // No explicit IV, 16-byte tag. TLS 1.3's padding and record type overhead
       // is added at another layer.
       {
-          /*cipher=*/TLS1_CK_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 & 0xffff,
+          /*cipher=*/SSL_CIPHER_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
           /*version=*/TLS1_2_VERSION,
           /*enc_key_len=*/32,
           /*mac_key_len=*/0,
@@ -463,7 +461,7 @@ TEST(SSLAEADContextTest, Lengths) {
           },
       },
       {
-          /*cipher=*/TLS1_CK_AES_128_GCM_SHA256 & 0xffff,
+          /*cipher=*/SSL_CIPHER_AES_128_GCM_SHA256,
           /*version=*/TLS1_3_VERSION,
           /*enc_key_len=*/16,
           /*mac_key_len=*/0,
@@ -485,7 +483,7 @@ TEST(SSLAEADContextTest, Lengths) {
           },
       },
       {
-          /*cipher=*/TLS1_CK_CHACHA20_POLY1305_SHA256 & 0xffff,
+          /*cipher=*/SSL_CIPHER_CHACHA20_POLY1305_SHA256,
           /*version=*/TLS1_3_VERSION,
           /*enc_key_len=*/32,
           /*mac_key_len=*/0,
@@ -543,6 +541,64 @@ TEST(SSLAEADContextTest, Lengths) {
       }
     }
   }
+}
+
+TEST(SSLTest, ECHPublicName) {
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("")));
+  EXPECT_TRUE(ssl_is_valid_ech_public_name(StringAsBytes("example.com")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes(".example.com")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example.com.")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example..com")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("www.-example.com")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("www.example-.com")));
+  EXPECT_FALSE(
+      ssl_is_valid_ech_public_name(StringAsBytes("no_underscores.example")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("invalid_chars.\x01.example")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("invalid_chars.\xff.example")));
+  static const uint8_t kWithNUL[] = {'t', 'e', 's', 't', 0};
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(kWithNUL));
+
+  // Test an LDH label with every character and the maximum length.
+  EXPECT_TRUE(ssl_is_valid_ech_public_name(StringAsBytes(
+      "abcdefhijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes(
+      "abcdefhijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ-01234567899")));
+
+  // Inputs with trailing numeric components are rejected.
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("127.0.0.1")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example.1")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example.01")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example.0x01")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("example.0X01")));
+  // Leading zeros and values that overflow |uint32_t| are still rejected.
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("example.123456789000000000000000")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("example.012345678900000000000000")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("example.0x123456789abcdefABCDEF0")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(
+      StringAsBytes("example.0x0123456789abcdefABCDEF")));
+  // Adding a non-digit or non-hex character makes it a valid DNS name again.
+  // Single-component numbers are rejected.
+  EXPECT_TRUE(
+      ssl_is_valid_ech_public_name(StringAsBytes("example.1234567890a")));
+  EXPECT_TRUE(
+      ssl_is_valid_ech_public_name(StringAsBytes("example.01234567890a")));
+  EXPECT_TRUE(ssl_is_valid_ech_public_name(
+      StringAsBytes("example.0x123456789abcdefg")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("1")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("01")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("0x01")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("0X01")));
+  // Numbers with trailing dots are rejected. (They are already rejected by the
+  // LDH label rules, but the WHATWG URL parser additionally rejects them.)
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("1.")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("01.")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("0x01.")));
+  EXPECT_FALSE(ssl_is_valid_ech_public_name(StringAsBytes("0X01.")));
 }
 
 }  // namespace

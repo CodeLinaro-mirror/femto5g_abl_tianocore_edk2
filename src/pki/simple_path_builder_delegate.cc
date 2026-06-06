@@ -90,6 +90,10 @@ bool SimplePathBuilderDelegate::IsSignatureAlgorithmAcceptable(
     case SignatureAlgorithm::kRsaPssSha256:
     case SignatureAlgorithm::kRsaPssSha384:
     case SignatureAlgorithm::kRsaPssSha512:
+    case SignatureAlgorithm::kMtcProofDraftDavidben08:
+    case SignatureAlgorithm::kMldsa44:
+    case SignatureAlgorithm::kMldsa65:
+    case SignatureAlgorithm::kMldsa87:
       return true;
   }
   return false;
@@ -100,12 +104,7 @@ bool SimplePathBuilderDelegate::IsPublicKeyAcceptable(EVP_PKEY *public_key,
   int pkey_id = EVP_PKEY_id(public_key);
   if (pkey_id == EVP_PKEY_RSA) {
     // Extract the modulus length from the key.
-    RSA *rsa = EVP_PKEY_get0_RSA(public_key);
-    if (!rsa) {
-      return false;
-    }
-    unsigned int modulus_length_bits = RSA_bits(rsa);
-
+    unsigned int modulus_length_bits = EVP_PKEY_bits(public_key);
     if (modulus_length_bits < min_rsa_modulus_length_bits_) {
       errors->AddWarning(
           kRsaModulusTooSmall,
@@ -123,6 +122,12 @@ bool SimplePathBuilderDelegate::IsPublicKeyAcceptable(EVP_PKEY *public_key,
       return false;
     }
 
+    return true;
+  }
+
+  if (pkey_id == EVP_PKEY_ML_DSA_44 || pkey_id == EVP_PKEY_ML_DSA_65 ||
+      pkey_id == EVP_PKEY_ML_DSA_87) {
+    // ML-DSA keys are acceptable.
     return true;
   }
 
