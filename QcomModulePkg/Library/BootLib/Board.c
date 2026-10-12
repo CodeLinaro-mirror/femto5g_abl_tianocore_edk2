@@ -52,6 +52,7 @@ STATIC CONST CHAR8 *DeviceType[] = {
         [NVME] = "NVME",
         [VBLK] = "VBLK",
         [SDC] = "SD",
+        [SPINOR] = "SPINOR",
         [UNKNOWN] = "Unknown",
 };
 
@@ -61,6 +62,7 @@ STATIC CONST UINT32 DeviceTypeMedia[] = {
         [NAND] = SIGNATURE_32 ('n', 'a', 'n', 'd'),
         [NVME] = SIGNATURE_32 ('n', 'v' , 'm', 'e'),
         [VBLK] = SIGNATURE_32 ('V', 'B', 'L', 'K'),
+        [SPINOR] = SIGNATURE_32 ('s', 'n', 'o', 'r'),
 };
 
 RamPartitionEntry *RamPartitionEntries = NULL;
@@ -358,6 +360,8 @@ GetDeviceHandleInfo (VOID *HndlInfo, UINT32 MaxHandles, MemCardType Type)
     break;
   case SDC:
     Attribs = ApplySdBootStorageSelection (Attribs, &HandleFilter);
+  case SPINOR:
+    HandleFilter.RootDeviceType = &gEfiSpiNor0Guid;
     break;
   case UNKNOWN:
     DEBUG ((EFI_D_ERROR, "Device type unknown\n"));
@@ -376,7 +380,7 @@ GetDeviceHandleInfo (VOID *HndlInfo, UINT32 MaxHandles, MemCardType Type)
 
 /**
  Return a device type
- @retval         Device type : UNKNOWN | UFS | EMMC | NAND | NVME | VBLK
+ @retval  Device type : UNKNOWN | UFS | EMMC | NAND | NVME | VBLK | SPINOR
  **/
 STATIC UINT32
 GetCompatibleRootDeviceType (VOID)
@@ -398,8 +402,8 @@ GetCompatibleRootDeviceType (VOID)
 
 /**
  Return a device type
- @retval         Device type : UNKNOWN | UFS | EMMC | NAND | NVME | VBLK
-                               default is UNKNOWN
+ @retval  Device type : UNKNOWN | UFS | EMMC | NAND | NVME | VBLK | SPINOR
+                        default is UNKNOWN
  **/
 
 MemCardType
@@ -444,6 +448,9 @@ CheckRootDeviceType (VOID)
         } else if (!AsciiStrnCmp ((CHAR8 *)CardInfoData.card_type, "VBLK",
                                   AsciiStrLen ("VBLK"))) {
           Type = VBLK;
+        } else if (!AsciiStrnCmp ((CHAR8 *)CardInfoData.card_type, "SPINOR",
+                                  AsciiStrLen ("SPINOR"))) {
+          Type = SPINOR;
         } else {
           Type = GetCompatibleRootDeviceType ();
         }
@@ -465,6 +472,92 @@ GetRootDeviceType (CHAR8 *StrDeviceType, UINT32 Len)
 
   Type = CheckRootDeviceType ();
   AsciiSPrint (StrDeviceType, Len, "%a", DeviceType[Type]);
+}
+
+/**
+ Get storage type
+ @param[out] StorageGuid  : The storage GUID of UFS | EMMC | NAND |
+                                                NVME| VBLK | SPINOR
+                            The primary storage GUID by default
+ @param[in]  StorageName  : Storage type name (ufs, emmc, nvme, vblk, or spinor).
+ @param[in]  Lun          : Storage LUN number
+ **/
+EFI_STATUS
+GetStorageType (EFI_GUID *StorageGuid, CHAR16 *StorageName, INT32 Lun)
+{
+  UINT32 Type = UNKNOWN;
+  // UFS LUN GUIDs
+  STATIC CONST EFI_GUID *CONST LunGuids[] = {
+    &gEfiUfsLU0Guid, &gEfiUfsLU1Guid, &gEfiUfsLU2Guid, &gEfiUfsLU3Guid,
+    &gEfiUfsLU4Guid, &gEfiUfsLU5Guid, &gEfiUfsLU6Guid, &gEfiUfsLU7Guid,
+  };
+
+  if (!StorageGuid) {
+    DEBUG ((EFI_D_ERROR, "Invalid parameters to GetStorageType\n"));
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (Lun < 0) {
+    Lun = 0;
+  }
+
+  if (StorageName &&
+      StorageName[0] != L'\0') {
+    if (!StrnCmp (StorageName, L"ufs", StrLen (L"ufs"))) {
+      Type = UFS;
+    } else if (!StrnCmp (StorageName, L"emmc", StrLen (L"emmc"))) {
+      Type = EMMC;
+    } else if (!StrnCmp (StorageName, L"nand", StrLen (L"nand"))) {
+      Type = NAND;
+    } else if (!StrnCmp (StorageName, L"nvme", StrLen (L"nvme"))) {
+      Type = NVME;
+    } else if (!StrnCmp (StorageName, L"vblk", StrLen (L"vblk"))) {
+      Type = VBLK;
+    } else if (!StrnCmp (StorageName, L"spinor", StrLen (L"spinor"))) {
+      Type = SPINOR;
+    } else {
+      DEBUG ((EFI_D_ERROR, "Unrecognized StorageName provided\n"));
+      return EFI_INVALID_PARAMETER;
+    }
+  } else {
+    /* Get the primary storage GUID by default when StorageName is NULL */
+    Type = CheckRootDeviceType ();
+  }
+
+  switch (Type) {
+  case UFS:
+    if (Lun >= (INT32)ARRAY_SIZE (LunGuids)) {
+      DEBUG ((EFI_D_ERROR, "Invalid Lun(%d) for UFS\n", Lun));
+      return EFI_INVALID_PARAMETER;
+    }
+    CopyGuid (StorageGuid, LunGuids[Lun]);
+    break;
+  case EMMC:
+    CopyGuid (StorageGuid, &gEfiEmmcUserPartitionGuid);
+    break;
+  case NAND:
+    CopyGuid (StorageGuid, &gEfiNandUserPartitionGuid);
+    break;
+  case NVME:
+    CopyGuid (StorageGuid, &gEfiNvme0Guid);
+    break;
+  case VBLK:
+    CopyGuid (StorageGuid, &gVirtioMmioTransportGuid);
+    break;
+  case SPINOR:
+    CopyGuid (StorageGuid, &gEfiSpiNor0Guid);
+    break;
+  case UNKNOWN:
+    DEBUG ((EFI_D_ERROR,
+           "Failed to get the storage GUID: unknown device type\n"));
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (IsZeroGuid (StorageGuid)) {
+    DEBUG ((EFI_D_ERROR, "Invalid GUID for %a\n", DeviceType[Type]));
+    return EFI_OUT_OF_RESOURCES;
+  }
+  return EFI_SUCCESS;
 }
 
 /**
