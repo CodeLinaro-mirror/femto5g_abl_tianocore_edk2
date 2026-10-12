@@ -225,6 +225,15 @@ GetStorageHandle (INT32 Lun, HandleInfo *BlockIoHandle, UINT32 *MaxHandles)
         return EFI_NOT_FOUND;
       }
     }
+  } else if (Lun == NO_LUN_SPINOR) {
+    Attribs = BLK_IO_SEL_MATCH_ROOT_DEVICE;
+    HandleFilter.RootDeviceType = &gEfiSpiNor0Guid;
+    Status = GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
+    if (EFI_ERROR (Status) ||
+        *MaxHandles == 0) {
+      DEBUG ((EFI_D_ERROR, "Error getting block IO handle for Spinor\n"));
+      return EFI_NOT_FOUND;
+    }
   } else {
     HandleFilter.RootDeviceType = &LunGuids[Lun];
     Status =
@@ -1130,7 +1139,9 @@ PatchGpt (INT32 Lun, UINT8 *Gpt,
       (PrimaryGptHeader + BlkSz + TotalPart * PARTITION_ENTRY_SIZE);
   }
 
-  if (!Lun || Lun == NO_LUN) {
+  if (!Lun ||
+      Lun == NO_LUN ||
+      Lun == NO_LUN_SPINOR) {
     LastPartOffset =
       (TotalPart - 1) * PARTITION_ENTRY_SIZE + PARTITION_ENTRY_LAST_LBA;
   } else {

@@ -1679,8 +1679,10 @@ IsBootPtnUpdated (INT32 Lun, BOOLEAN *BootPtnUpdated)
   UINT32 j;
 
   *BootPtnUpdated = FALSE;
-  if (Lun == NO_LUN)
+  if (Lun == NO_LUN ||
+      Lun == NO_LUN_SPINOR) {
     Lun = 0;
+  }
 
   for (j = 0; j < Ptable[Lun].MaxHandles; j++) {
     Status =
@@ -1988,6 +1990,12 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
       Lun = NO_LUN;
       LunSet = FALSE;
     }
+
+    if (CompareGuid (&StorageType, &gEfiSpiNor0Guid)) {
+      Lun = NO_LUN_SPINOR;
+      LunSet = FALSE;
+    }
+
     DEBUG ((EFI_D_INFO, "Attemping to update partition table\n"));
     DEBUG ((EFI_D_INFO, "*************** Current partition Table Dump Start "
                         "*******************\n"));

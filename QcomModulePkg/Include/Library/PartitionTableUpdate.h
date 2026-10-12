@@ -158,6 +158,8 @@ table in the respective position mentioned below.
 #define MAX_SLOTS 2
 #define MAX_LUNS 8
 #define NO_LUN -1
+#define NO_LUN_SPINOR -2
+
 #ifdef ENABLE_SPINOR_SLOT_SYNC
 /* Multi-storage: UFS + NVMe + Spinor */
 #define MAX_PTABLE_NUM (MAX_LUNS + 1 + 1)
