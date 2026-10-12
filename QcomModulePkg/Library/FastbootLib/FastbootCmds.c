@@ -289,7 +289,9 @@ STATIC EFI_STATUS FastbootUnInit (VOID)
  * These Variables must not be temporary, shallow copies are used.
  */
 STATIC VOID
-FastbootPublishVar (IN CONST CHAR8 *Name, IN CONST CHAR8 *Value)
+FastbootPublishVar (IN CONST CHAR8 *Name,
+                    IN CONST CHAR8 *Value,
+                    IN EFI_GUID *StorageType)
 {
   FASTBOOT_VAR *Var;
   Var = AllocateZeroPool (sizeof (*Var));
@@ -298,6 +300,9 @@ FastbootPublishVar (IN CONST CHAR8 *Name, IN CONST CHAR8 *Value)
     Varlist = Var;
     Var->name = Name;
     Var->value = Value;
+    if (StorageType) {
+      CopyGuid (&Var->StorageType, StorageType);
+    }
   } else {
     DEBUG ((EFI_D_VERBOSE,
             "Failed to publish a variable readable(%a): malloc error!\n",
@@ -498,6 +503,7 @@ STATIC VOID FastbootPublishSlotVars (VOID)
   CHAR8 PartitionNameAscii[MAX_GPT_NAME_SIZE];
   UINT32 RetryCount = 0;
   BOOLEAN Set = FALSE;
+  EFI_GUID StorageType = {0};
 
   GetPartitionCount (&PartitionCount);
   /*Scan through partition entries, populate the attributes*/
@@ -521,7 +527,8 @@ STATIC VOID FastbootPublishSlotVars (VOID)
       AsciiStrnCatS (BootSlotInfo[j].SlotSuccessfulVar, SLOT_ATTR_SIZE, Suffix,
                      AsciiStrLen (Suffix));
       FastbootPublishVar (BootSlotInfo[j].SlotSuccessfulVar,
-                          BootSlotInfo[j].SlotSuccessfulVal);
+                          BootSlotInfo[j].SlotSuccessfulVal,
+                          &PtnEntries[i].StorageType);
 
       AsciiStrnCpyS (BootSlotInfo[j].SlotUnbootableVar, SLOT_ATTR_SIZE,
                      "slot-unbootable:", AsciiStrLen ("slot-unbootable:"));
@@ -534,7 +541,8 @@ STATIC VOID FastbootPublishSlotVars (VOID)
       AsciiStrnCatS (BootSlotInfo[j].SlotUnbootableVar, SLOT_ATTR_SIZE, Suffix,
                      AsciiStrLen (Suffix));
       FastbootPublishVar (BootSlotInfo[j].SlotUnbootableVar,
-                          BootSlotInfo[j].SlotUnbootableVal);
+                          BootSlotInfo[j].SlotUnbootableVal,
+                          &PtnEntries[i].StorageType);
 
       AsciiStrnCpyS (BootSlotInfo[j].SlotRetryCountVar, SLOT_ATTR_SIZE,
                      "slot-retry-count:", AsciiStrLen ("slot-retry-count:"));
@@ -546,23 +554,28 @@ STATIC VOID FastbootPublishSlotVars (VOID)
       AsciiStrnCatS (BootSlotInfo[j].SlotRetryCountVar, SLOT_ATTR_SIZE, Suffix,
                      AsciiStrLen (Suffix));
       FastbootPublishVar (BootSlotInfo[j].SlotRetryCountVar,
-                          BootSlotInfo[j].SlotRetryCountVal);
+                          BootSlotInfo[j].SlotRetryCountVal,
+                          &PtnEntries[i].StorageType);
       j++;
     }
   }
-  FastbootPublishVar ("has-slot:boot", "yes");
+
+  GetStorageType (&StorageType, NULL, Lun);
+  FastbootPublishVar ("has-slot:boot", "yes", &StorageType);
   UnicodeStrToAsciiStr (GetCurrentSlotSuffix ().Suffix, CurrentSlotFB);
 
   /* Here CurrentSlotFB will only have value of "_a" or "_b".*/
   SKIP_FIRSTCHAR_IN_SLOT_SUFFIX (CurrentSlotFB);
 
-  FastbootPublishVar ("current-slot", CurrentSlotFB);
+  FastbootPublishVar ("current-slot", CurrentSlotFB, &StorageType);
   FastbootPublishVar ("has-slot:system",
                       PartitionHasMultiSlot ((CONST CHAR16 *)L"system") ? "yes"
-                                                                        : "no");
+                                                                        : "no",
+                      &StorageType);
   FastbootPublishVar ("has-slot:modem",
                       PartitionHasMultiSlot ((CONST CHAR16 *)L"modem") ? "yes"
-                                                                       : "no");
+                                                                       : "no",
+                      &StorageType);
   return;
 }
 
@@ -578,6 +591,7 @@ STATIC VOID PopulateMultislotMetadata (VOID)
   UINT32 PartitionCount = 0;
   CHAR8 *Suffix = NULL;
   CHAR8 PartitionNameAscii[MAX_GPT_NAME_SIZE];
+  EFI_GUID StorageType = {0};
 
   GetPartitionCount (&PartitionCount);
   if (!InitialPopulate) {
@@ -597,8 +611,9 @@ STATIC VOID PopulateMultislotMetadata (VOID)
       }
     }
 
+    GetStorageType (&StorageType, NULL, Lun);
     AsciiSPrint (SlotCountVar, sizeof (SlotCountVar), "%d", SlotCount);
-    FastbootPublishVar ("slot-count", SlotCountVar);
+    FastbootPublishVar ("slot-count", SlotCountVar, &StorageType);
 
     /*Allocate memory for available number of slots*/
     BootSlotInfo = AllocateZeroPool (
@@ -2403,6 +2418,44 @@ CmdSetActive (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
 }
 #endif
 
+/* ASCII variant used by CmdGetVar: advances *Arg past the "storage_type:"
+ * prefix and resolves the storage GUID. */
+STATIC EFI_STATUS
+ParseStorageTypeAscii (IN OUT CONST CHAR8 **Arg,
+                       OUT EFI_GUID *StorageType)
+{
+  CHAR8   StorageName[MAX_GPT_NAME_SIZE]    = "";
+  CHAR16  StorageNameUni[MAX_GPT_NAME_SIZE] = L"";
+  CONST CHAR8 *Token = AsciiStrStr (*Arg, ":");
+  EFI_STATUS Status;
+
+  if (Token) {
+    UINTN PrefixLen = Token - *Arg;
+    if (!AsciiStrnCmp (*Arg, "spinor", PrefixLen) ||
+        !AsciiStrnCmp (*Arg, "emmc",   PrefixLen) ||
+        !AsciiStrnCmp (*Arg, "ufs",    PrefixLen) ||
+        !AsciiStrnCmp (*Arg, "nvme",   PrefixLen) ||
+        !AsciiStrnCmp (*Arg, "nand",   PrefixLen)) {
+      Status = AsciiStrnCpyS (StorageName, MAX_GPT_NAME_SIZE, *Arg, PrefixLen);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      *Arg = Token + 1;
+    }
+  }
+
+  if (StorageName[0] != '\0') {
+    AsciiStrToUnicodeStr (StorageName, StorageNameUni);
+  }
+
+  Status = GetStorageType (StorageType, StorageNameUni, Lun);
+  if (EFI_ERROR (Status) ||
+      IsZeroGuid (StorageType)) {
+    return EFI_NOT_FOUND;
+  }
+  return EFI_SUCCESS;
+}
+
 STATIC VOID
 FlashCompleteHandler (IN EFI_EVENT Event, IN VOID *Context)
 {
@@ -2992,8 +3045,10 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
   FASTBOOT_VAR *Var;
   Slot CurrentSlot;
   CHAR16 PartNameUniStr[MAX_GPT_NAME_SIZE];
-  CHAR8 *Token = AsciiStrStr (Arg, "partition-");
+  CHAR8 *Token = NULL;
   CHAR8 CurrentSlotAsc[MAX_SLOT_SUFFIX_SZ];
+  EFI_GUID StorageType = {0};
+  EFI_STATUS Status = EFI_SUCCESS;
 
   UpdateGetVarVariable ();
 
@@ -3002,6 +3057,13 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
     return;
   }
 
+  Status = ParseStorageTypeAscii (&Arg, &StorageType);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Invalid storage type");
+    return;
+  }
+
+  Token = AsciiStrStr (Arg, "partition-");
   if (Token) {
     Token = AsciiStrStr (Arg, ":");
     if (Token) {
@@ -3025,7 +3087,11 @@ CmdGetVar (CONST CHAR8 *Arg, VOID *Data, UINT32 Size)
   }
 
   for (Var = Varlist; Var; Var = Var->next) {
-    if (!AsciiStrCmp (Var->name, Arg)) {
+    if (!AsciiStrCmp (Var->name, Arg) &&
+        (IsZeroGuid (&Var->StorageType) ||
+         CompareGuid (&Var->StorageType, &StorageType) ||
+         (IsUfsLunGuid (&Var->StorageType) &&
+          IsUfsLunGuid (&StorageType)))) {
       FastbootOkay (Var->value);
       return;
     }
@@ -4197,7 +4263,8 @@ PublishGetVarPartitionInfo (
 
     if (PublishSize) {
       FastbootPublishVar (PublishedPartInfo[PtnLoopCount].getvar_size_str,
-                              PublishedPartInfo[PtnLoopCount].size_response);
+                          PublishedPartInfo[PtnLoopCount].size_response,
+                          &PtnEntries[PtnLoopCount].StorageType);
     } else {
         DEBUG ((EFI_D_ERROR, "Error Publishing size info for %s partition\n",
                                                         PartitionNameUniCode));
@@ -4206,7 +4273,8 @@ PublishGetVarPartitionInfo (
 
     if (PublishType) {
       FastbootPublishVar (PublishedPartInfo[PtnLoopCount].getvar_type_str,
-                              PublishedPartInfo[PtnLoopCount].type_response);
+                          PublishedPartInfo[PtnLoopCount].type_response,
+                          &PtnEntries[PtnLoopCount].StorageType);
     } else {
         DEBUG ((EFI_D_ERROR, "Error Publishing type info for %s partition\n",
                                                         PartitionNameUniCode));
@@ -4267,6 +4335,7 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
   BOOLEAN MultiSlotBoot = PartitionHasMultiSlot ((CONST CHAR16 *)L"boot");
   MemCardType Type = UNKNOWN;
   VirtualAbMergeStatus SnapshotMergeStatus;
+  EFI_GUID StorageType = {0};
 
   mDataBuffer = Base;
   mNumDataBytes = Size;
@@ -4334,20 +4403,23 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
     DEBUG ((EFI_D_ERROR, "Error Finding board serial num: %x\n", Status));
     return Status;
   }
+
+  /* Get the primary storage GUID by default when StorageName is NULL */
+  GetStorageType (&StorageType, NULL, Lun);
   /* Publish getvar variables */
-  FastbootPublishVar ("kernel", "uefi");
+  FastbootPublishVar ("kernel", "uefi", &StorageType);
   AsciiSPrint (MaxDownloadSizeStr,
                   sizeof (MaxDownloadSizeStr), "%ld", MaxDownLoadSize);
-  FastbootPublishVar ("max-download-size", MaxDownloadSizeStr);
+  FastbootPublishVar ("max-download-size", MaxDownloadSizeStr, &StorageType);
 
   if (IsDynamicPartitionSupport ()) {
-    FastbootPublishVar ("is-userspace", "no");
+    FastbootPublishVar ("is-userspace", "no", &StorageType);
   }
 
   AsciiSPrint (FullProduct, sizeof (FullProduct), "%a", PRODUCT_NAME);
-  FastbootPublishVar ("product", FullProduct);
-  FastbootPublishVar ("serialno", StrSerialNum);
-  FastbootPublishVar ("secure", IsSecureBootEnabled () ? "yes" : "no");
+  FastbootPublishVar ("product", FullProduct, &StorageType);
+  FastbootPublishVar ("serialno", StrSerialNum, &StorageType);
+  FastbootPublishVar ("secure", IsSecureBootEnabled () ? "yes" : "no", &StorageType);
   if (MultiSlotBoot) {
     /*Find ActiveSlot, bydefault _a will be the active slot
      *Populate MultiSlotMeta data will publish fastboot variables
@@ -4367,43 +4439,43 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
   GetRootDeviceType (DeviceType, sizeof (DeviceType));
   AsciiSPrint (StrVariant, sizeof (StrVariant), "%a %a", HWPlatformBuf,
                DeviceType);
-  FastbootPublishVar ("variant", StrVariant);
+  FastbootPublishVar ("variant", StrVariant, &StorageType);
   GetPageSize (&BlkSize);
   AsciiSPrint (LogicalBlkSizeStr, sizeof (LogicalBlkSizeStr), " 0x%x", BlkSize);
-  FastbootPublishVar ("logical-block-size", LogicalBlkSizeStr);
+  FastbootPublishVar ("logical-block-size", LogicalBlkSizeStr, &StorageType);
   Type = CheckRootDeviceType ();
   if (Type == NAND) {
     BlkSize = NAND_PAGES_PER_BLOCK * BlkSize;
   }
 
   AsciiSPrint (EraseBlkSizeStr, sizeof (EraseBlkSizeStr), " 0x%x", BlkSize);
-  FastbootPublishVar ("erase-block-size", EraseBlkSizeStr);
+  FastbootPublishVar ("erase-block-size", EraseBlkSizeStr, &StorageType);
   GetDevInfo (&DevInfoPtr);
-  FastbootPublishVar ("version-bootloader", DevInfoPtr->bootloader_version);
-  FastbootPublishVar ("version-baseband", DevInfoPtr->radio_version);
+  FastbootPublishVar ("version-bootloader", DevInfoPtr->bootloader_version, &StorageType);
+  FastbootPublishVar ("version-baseband", DevInfoPtr->radio_version, &StorageType);
   BatterySocOk = TargetBatterySocOk (&BatteryVoltage);
   AsciiSPrint (StrBatteryVoltage, sizeof (StrBatteryVoltage), "%d",
                BatteryVoltage);
-  FastbootPublishVar ("battery-voltage", StrBatteryVoltage);
+  FastbootPublishVar ("battery-voltage", StrBatteryVoltage, &StorageType);
   AsciiSPrint (StrBatterySocOk, sizeof (StrBatterySocOk), "%a",
                BatterySocOk ? "yes" : "no");
-  FastbootPublishVar ("battery-soc-ok", StrBatterySocOk);
+  FastbootPublishVar ("battery-soc-ok", StrBatterySocOk, &StorageType);
   AsciiSPrint (ChargeScreenEnable, sizeof (ChargeScreenEnable), "%d",
                IsChargingScreenEnable ());
-  FastbootPublishVar ("charger-screen-enabled", ChargeScreenEnable);
+  FastbootPublishVar ("charger-screen-enabled", ChargeScreenEnable, &StorageType);
   AsciiSPrint (OffModeCharge, sizeof (OffModeCharge), "%d",
                IsChargingScreenEnable ());
-  FastbootPublishVar ("off-mode-charge", ChargeScreenEnable);
-  FastbootPublishVar ("unlocked", IsUnlocked () ? "yes" : "no");
+  FastbootPublishVar ("off-mode-charge", ChargeScreenEnable, &StorageType);
+  FastbootPublishVar ("unlocked", IsUnlocked () ? "yes" : "no", &StorageType);
 
   AsciiSPrint (StrSocVersion, sizeof (StrSocVersion), "%x",
                 BoardPlatformChipVersion ());
-  FastbootPublishVar ("hw-revision", StrSocVersion);
+  FastbootPublishVar ("hw-revision", StrSocVersion, &StorageType);
 
   if (IsDisableParallelDownloadFlash()) {
-    FastbootPublishVar ("parallel-download-flash", "no");
+    FastbootPublishVar ("parallel-download-flash", "no", &StorageType);
   } else {
-    FastbootPublishVar ("parallel-download-flash", "yes");
+    FastbootPublishVar ("parallel-download-flash", "yes", &StorageType);
   }
 
   /* Register handlers for the supported commands*/
@@ -4433,7 +4505,7 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
     AsciiSPrint (SnapshotMergeState,
                   AsciiStrLen (VabSnapshotMergeStatus[SnapshotMergeStatus]) + 1,
                   "%a", VabSnapshotMergeStatus[SnapshotMergeStatus]);
-    FastbootPublishVar ("snapshot-update-status", SnapshotMergeState);
+    FastbootPublishVar ("snapshot-update-status", SnapshotMergeState, &StorageType);
   }
 
   // Read Allow Ulock Flag
