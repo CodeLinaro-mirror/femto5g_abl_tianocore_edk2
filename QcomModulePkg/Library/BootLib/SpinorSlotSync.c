@@ -58,6 +58,8 @@ extern EFI_GUID gSpinorXblBootGuid;
 /* Number of CHAR16 in a GPT partition name field (72 bytes / 2). */
 #define SPINOR_PART_NAME_CHARS  (MAX_GPT_NAME_SIZE / 2)
 
+STATIC UINT32 MaxSpinorNum;
+
 /* ======================================================================== *
  *  Small string / entry helpers                                            *
  * ======================================================================== */
@@ -188,6 +190,47 @@ GetSpinorBlockIo (OUT EFI_BLOCK_IO_PROTOCOL **BlockIo)
   return EFI_SUCCESS;
 }
 
+UINT32 GetMaxSpinorNum (VOID)
+{
+  return MaxSpinorNum;
+}
+
+EFI_STATUS
+EnumerateSpinorPartitions (IN OUT struct StoragePartInfo *Ptable)
+{
+  PartiSelectFilter HandleFilter;
+  UINT32 Attribs = 0;
+  EFI_STATUS Status;
+
+  if (!Ptable) {
+    DEBUG ((EFI_D_ERROR, "Invalid parameter for enumerating spinor partitions\n"));
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Attribs |= BLK_IO_SEL_MATCH_ROOT_DEVICE;
+  Ptable->MaxHandles = ARRAY_SIZE (Ptable->HandleInfoList);
+  HandleFilter.PartitionType = NULL;
+  HandleFilter.VolumeName = NULL;
+  HandleFilter.RootDeviceType = &gEfiSpiNor0Guid;
+
+  Status = GetBlkIOHandles (Attribs, &HandleFilter,
+                            &Ptable->HandleInfoList[0],
+                            &Ptable->MaxHandles);
+  /* If we fail to get block for a spinor that means the spinor is not
+   * configured and unused, ignore the error and continue with the next
+   * spinor
+   */
+  if (!EFI_ERROR (Status) &&
+      Ptable->MaxHandles > 0) {
+    Ptable->StorageType = gEfiSpiNor0Guid;
+    MaxSpinorNum = 1;
+    return EFI_SUCCESS;
+  }
+
+  DEBUG ((EFI_D_ERROR, "Error populating Spinor block IO handles\n"));
+  return EFI_NOT_FOUND;
+}
+
 /* ======================================================================== *
  *                                                                          *
  *  Reads the SPINOR GPT (primary + backup), swaps the 16-byte TYPE-GUID     *
@@ -202,7 +245,7 @@ GetSpinorBlockIo (OUT EFI_BLOCK_IO_PROTOCOL **BlockIo)
  *  TYPE-GUID anchor (see ReadSpinorActiveSlot).                              *
  * ======================================================================== */
 
-STATIC EFI_STATUS
+EFI_STATUS
 UpdateSpinorPartitionAttributes (IN CONST CHAR16 *TargetSuffix,
                                  IN UINT32 UpdateType)
 {
@@ -596,6 +639,27 @@ EFI_STATUS
 SetSpinorActiveSlot (IN Slot *NewSlot)
 {
   (VOID)NewSlot;
+  return EFI_UNSUPPORTED;
+}
+
+UINT32 GetMaxSpinorNum (VOID)
+{
+  return 0;
+}
+
+EFI_STATUS
+EnumerateSpinorPartitions (IN OUT struct StoragePartInfo *Ptable)
+{
+  (VOID)Ptable;
+  return EFI_UNSUPPORTED;
+}
+
+EFI_STATUS
+UpdateSpinorPartitionAttributes (IN CONST CHAR16 *TargetSuffix,
+                                 IN UINT32 UpdateType)
+{
+  (VOID)TargetSuffix;
+  (VOID)UpdateType;
   return EFI_UNSUPPORTED;
 }
 
