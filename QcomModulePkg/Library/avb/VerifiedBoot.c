@@ -93,6 +93,10 @@ STATIC struct boolean_string BooleanString[] = {
     {TRUE, "true"}
 };
 
+#ifdef AUTO_VIRT_ABL
+#define SDV_DICE_AVB_PROPERTY  "com.qualcomm.sdv.dice"
+#endif
+
 typedef struct {
   AvbOps *Ops;
   AvbSlotVerifyData *SlotData;
@@ -1360,6 +1364,53 @@ out:
   return FALSE;
 }
 
+#ifdef AUTO_VIRT_ABL
+STATIC BOOLEAN
+IsSdvDiceEnabledByAvbProperty (AvbSlotVerifyData *SlotData)
+{
+  CONST CHAR8 *PropValPtr;
+  UINTN PropValSize = 0;
+  AvbVBMetaImageHeader VbmetaHeader;
+
+  if (SlotData == NULL ||
+      SlotData->num_vbmeta_images == 0 ||
+      SlotData->vbmeta_images == NULL ||
+      SlotData->vbmeta_images[0].vbmeta_data == NULL ||
+      SlotData->vbmeta_images[0].vbmeta_size < sizeof (VbmetaHeader)) {
+    return FALSE;
+  }
+
+  avb_vbmeta_image_header_to_host_byte_order (
+      (CONST AvbVBMetaImageHeader *)SlotData->vbmeta_images[0].vbmeta_data,
+      &VbmetaHeader);
+  if (VbmetaHeader.flags & AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED) {
+    return FALSE;
+  }
+
+  PropValPtr = avb_property_lookup (
+      SlotData->vbmeta_images[0].vbmeta_data,
+      SlotData->vbmeta_images[0].vbmeta_size,
+      SDV_DICE_AVB_PROPERTY,
+      0,
+      &PropValSize);
+
+  if (PropValPtr == NULL || PropValSize != 1 || PropValPtr[0] != '1') {
+    return FALSE;
+  }
+
+  for (UINTN Index = 0; Index < SlotData->num_loaded_partitions; Index++) {
+    AvbPartitionData *Partition = &SlotData->loaded_partitions[Index];
+
+    if (AsciiStrCmp (Partition->partition_name, "boot") == 0) {
+      return (Partition->verify_result == AVB_SLOT_VERIFY_RESULT_OK &&
+              Partition->digest != NULL && Partition->digest_size != 0);
+    }
+  }
+
+  return FALSE;
+}
+#endif
+
 #ifdef PVMFW_REVERIFY
 STATIC EFI_STATUS ReverifyPvmfwImage (BootInfo *Info,
                                       CONST CHAR8 *SlotSuffix,
@@ -1932,12 +1983,20 @@ LoadImageAndAuthVB2 (BootInfo *Info, BOOLEAN HibernationResume,
             VbSn[Info->BootState].name));
   }
 
+#ifdef AUTO_VIRT_ABL
+  Info->HasSdvDiceEnabled =
+      (Result == AVB_SLOT_VERIFY_RESULT_OK) &&
+      IsSdvDiceEnabledByAvbProperty (SlotData);
+#endif
 #ifndef USE_DUMMY_BCC
   if (Info->HasPvmFw || Info->HasSdvDiceEnabled) {
     EFI_STATUS BccStatus = PopulateBccParams (SlotData,
                                               Info,
                                               BccParams);
     if (BccStatus != EFI_SUCCESS) {
+#ifdef AUTO_VIRT_ABL
+        Info->HasSdvDiceEnabled = FALSE;
+#endif
         DEBUG ((EFI_D_ERROR, "VB2: PopulateBccParams failed with Status: %r\n",
                 BccStatus));
     }
@@ -2665,7 +2724,9 @@ LoadImageAndAuth (BootInfo *Info, BOOLEAN HibernationResume,
   Info->HasSdvDiceEnabled = false;
   Info->SdvDiceLeaf = false;
 #ifdef SDV_DICE_ENABLED
+#ifndef AUTO_VIRT_ABL
   Info->HasSdvDiceEnabled = true;
+#endif
 #endif
 #ifdef AUTO_VIRT_ABL
   Info->SdvDiceLeaf = true;
