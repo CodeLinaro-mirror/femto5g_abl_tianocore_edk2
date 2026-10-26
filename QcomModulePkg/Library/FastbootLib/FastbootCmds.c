@@ -134,6 +134,7 @@ STATIC CHAR8 LogicalBlkSizeStr[MAX_RSP_SIZE];
 STATIC CHAR8 EraseBlkSizeStr[MAX_RSP_SIZE];
 STATIC CHAR8 MaxDownloadSizeStr[MAX_RSP_SIZE];
 STATIC CHAR8 SnapshotMergeState[MAX_RSP_SIZE];
+STATIC CHAR8 StorageTypeName[MAX_RSP_SIZE];
 
 struct GetVarSlotInfo {
   CHAR8 SlotSuffix[MAX_SLOT_SUFFIX_SZ];
@@ -4195,6 +4196,65 @@ GetPartitionSizeViaName (IN CHAR16 *PartName,
 }
 
 STATIC EFI_STATUS
+GetStorageTypeName (CHAR8 *StorageType, UINT32 Len)
+{
+  UINT32 MaxSpinorNum = GetMaxSpinorNum ();
+  UINT32 MaxLuns = GetMaxLuns ();
+  BOOLEAN IsUfs = FALSE;
+  EFI_STATUS Status;
+  UINT16 Count;
+
+  if (MaxSpinorNum > MaxLuns) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  if (MaxSpinorNum > 0) {
+    Status = AsciiStrnCatS (StorageType, Len, "spinor", AsciiStrLen ("spinor"));
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
+  for (Count = 0; Count < MaxLuns - MaxSpinorNum; Count++) {
+    CONST CHAR8 *TypeName = NULL;
+
+    if (IsUfsLunGuid (&Ptable[Count].StorageType)) {
+      if (IsUfs) {
+        continue;
+      }
+      TypeName = "ufs";
+      IsUfs = TRUE;
+    } else if (CompareGuid (&Ptable[Count].StorageType, &gEfiNandUserPartitionGuid)) {
+      TypeName = "nand";
+    } else if (CompareGuid (&Ptable[Count].StorageType, &gVirtioMmioTransportGuid)) {
+      TypeName = "vblk";
+    } else if (CompareGuid (&Ptable[Count].StorageType, &gEfiEmmcUserPartitionGuid)) {
+      TypeName = "emmc";
+    } else if (CompareGuid (&Ptable[Count].StorageType, &gEfiNvme0Guid)) {
+      TypeName = "nvme";
+    }
+
+    if (TypeName == NULL) {
+      continue;
+    }
+
+    if (StorageType[0] != '\0') {
+      Status = AsciiStrnCatS (StorageType, Len, "+", 1);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
+
+    Status = AsciiStrnCatS (StorageType, Len, TypeName, AsciiStrLen (TypeName));
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+  }
+
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
 PublishGetVarPartitionInfo (
                             IN struct GetVarPartitionInfo *PublishedPartInfo,
                             IN UINT32 NumParts)
@@ -4477,6 +4537,13 @@ FastbootCommandSetup (IN VOID *Base, IN UINT64 Size)
   } else {
     FastbootPublishVar ("parallel-download-flash", "yes", &StorageType);
   }
+
+  Status = GetStorageTypeName (StorageTypeName, sizeof (StorageTypeName));
+  if (Status != EFI_SUCCESS) {
+    DEBUG ((EFI_D_ERROR, "Error Finding storage name: %x\n", Status));
+    return Status;
+  }
+  FastbootPublishVar ("storage-type", StorageTypeName, &StorageType);
 
   /* Register handlers for the supported commands*/
   UINT32 FastbootCmdCnt = sizeof (cmd_list) / sizeof (cmd_list[0]);

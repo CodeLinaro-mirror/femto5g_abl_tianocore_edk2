@@ -101,6 +101,9 @@
   gEfiRecoveryImgPartitionGuid
   gQcomTokenSpaceGuid
   gBlockIoRefreshGuid
+  gEfiNandUserPartitionGuid
+  gVirtioMmioTransportGuid
+  gEfiEmmcUserPartitionGuid
   gEfiNvme0Guid
   gEfiSpiNor0Guid
 
