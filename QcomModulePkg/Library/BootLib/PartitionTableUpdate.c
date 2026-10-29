@@ -1251,6 +1251,28 @@ BOOLEAN IsCurrentSlotBootable (VOID)
   return FALSE;
 }
 
+/* Retry count of the active slot; 0 if already marked successful,
+ * since FindBootableSlot only decrements it for unsuccessful slots.
+ */
+UINT64 GetCurrentSlotTriesRemaining (VOID)
+{
+  Slot CurrentSlot = {{0}};
+  struct PartitionEntry *BootPartition = NULL;
+
+  if (GetActiveSlot (&CurrentSlot) != EFI_SUCCESS) {
+    return 0;
+  }
+
+  BootPartition = GetBootPartitionEntry (&CurrentSlot);
+  if (BootPartition == NULL ||
+      (BootPartition->PartEntry.Attributes & PART_ATT_SUCCESSFUL_VAL)) {
+    return 0;
+  }
+
+  return (BootPartition->PartEntry.Attributes & PART_ATT_MAX_RETRY_COUNT_VAL) >>
+         PART_ATT_MAX_RETRY_CNT_BIT;
+}
+
 BOOLEAN
 IsSuffixEmpty (Slot *CheckSlot)
 {

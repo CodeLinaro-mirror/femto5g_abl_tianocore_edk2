@@ -1093,7 +1093,7 @@ STATIC EFI_STATUS
 LoadImageAndAuthVB2 (BootInfo *Info)
 {
   EFI_STATUS Status = EFI_SUCCESS;
-  AvbSlotVerifyResult Result;
+  AvbSlotVerifyResult Result = AVB_SLOT_VERIFY_RESULT_OK;
   AvbSlotVerifyData *SlotData = NULL;
   VB2Data *VBData = NULL;
   AvbOpsUserData *UserData = NULL;
@@ -1455,6 +1455,14 @@ out:
     }
     Info->BootState = RED;
     if (Info->MultiSlotBoot) {
+      if (Result == AVB_SLOT_VERIFY_RESULT_ERROR_IO &&
+          GetCurrentSlotTriesRemaining () > 0 &&
+          !IsABRetryCountDisabled () && !IsBootDevImage () &&
+          IsABRetryCountUpdateRequired ()) {
+        DEBUG ((EFI_D_ERROR, "AVB IO error, retry boot\n"));
+        gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+        return EFI_LOAD_ERROR;
+      }
       HandleActiveSlotUnbootable ();
       /* HandleActiveSlotUnbootable should have swapped slots and
        * reboot the device. If no bootable slot found, enter fastboot
