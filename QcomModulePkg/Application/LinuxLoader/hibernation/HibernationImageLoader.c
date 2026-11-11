@@ -60,6 +60,7 @@
 #include "KeymasterClient.h"
 
 #define IS_ZERO_PFN(pfn) ((pfn) & ((UINT64) 1 << 63))
+#define PFN_VALUE(pfn) ((pfn) & ~((UINT64) 1 << 63))
 #define IS_COMPRESS(flag) ((flag) & ( 1 << 4 ))
 #define BUG(Fmt, ...) {\
                 printf ("Fatal error " Fmt, ##__VA_ARGS__); \
@@ -115,6 +116,11 @@ static UINT8 silver_core = NUM_SILVER_CORES;
 static UINT32 number_of_page_per_silver_core = 0;
 static UINT32 number_of_page_per_gold_core = 0;
 
+/* Ranges PreallocateFreeRanges() took from UEFI, given back on a failed restore */
+static UINT64 PreAddr[100];
+static UINT64 PreNum[100];
+static INT32 PreCount;
+
 typedef struct MappedRange {
         UINT64 Start, End;
         struct MappedRange * Next;
@@ -126,6 +132,11 @@ static UINT32 NrCopyPages;
 static UINT32 NrMetaPages;
 /* number of image kernel pages bounced due to conflict with UEFI */
 static UINT64 BouncedPages;
+/* Bounce entries that point at the zero page and use no bounce page */
+static UINT64 gZeroBounces;
+/* Analysis: pages checked by GetUnusedPfn() and rejected as not free */
+static UINT64 gWalkCalls;
+static UINT64 gWalkRejects;
 /* zero page pfn */
 static UINT64 ZeroPagePfn;
 
@@ -160,10 +171,11 @@ typedef struct BouncePfnEntry {
 }BouncePfnEntry;
 
 /*
- * Size of the buffer where disk IO is performed.If any kernel pages are
- * destined to be here, they will be bounced.
+ * Size of the buffer where disk IO is performed. If any kernel pages are
+ * destined to be here, they will be bounced. Kept small so less memory is
+ * claimed before the free-range snapshot, leaving more room for bounce pages.
  */
-#define DISK_BUFFER_SIZE 64 * 1024 * 1024
+#define DISK_BUFFER_SIZE 8 * 1024 * 1024
 #define DISK_BUFFER_PAGES (DISK_BUFFER_SIZE / PAGE_SIZE)
 
 #define OUT_OF_MEMORY -1
@@ -320,30 +332,54 @@ static VOID CopyPage (UINT64 SrcPfn, UINT64 DstPfn)
 static VOID InitKernelPfnIterator (UINT64 *Array)
 {
         struct KernelPfnIterator *Iter = &KernelPfnIteratorObj;
+        UINT64 Index = 0, DataPages = 0;
+        UINT64 Cap = (UINT64) NrMetaPages * PFN_INDEXES_PER_PAGE;
+
         Iter->PfnArray = Array;
-        Iter->MaxIndex = NrCopyPages;
+        /* Start before pair (0,1) so the first gap is used as well */
+        Iter->CurIndex = -1;
+        Iter->CurBlock.BasePfn = 0;
+        Iter->CurBlock.AvailablePfns = 0;
+        /*
+         * The pfn list has one entry per saved page, zero pages included
+         * (flagged with bit 63), but NrCopyPages counts only the non-zero
+         * ones. Walk the list to find its real length.
+         */
+        while (DataPages < NrCopyPages && Index < Cap) {
+                if (!IS_ZERO_PFN (Array[Index])) {
+                        DataPages++;
+                }
+                Index++;
+        }
+        /* Zero pages listed after the last data page; ~0 ends the list */
+        while (Index < Cap && IS_ZERO_PFN (Array[Index]) &&
+               Array[Index] != ~((UINT64) 0)) {
+                Index++;
+        }
+        Iter->MaxIndex = Index;
 }
 
 static INT32 FindNextAvailableBlock (struct KernelPfnIterator *Iter)
 {
         UINT32 AvailablePfns;
-        static BOOLEAN IndexMaxedOutPrinted = FALSE;
+        UINT64 CurPfn, NextPfn;
 
         do {
-                UINT64 CurPfn, NextPfn;
                 Iter->CurIndex++;
-                if (Iter->CurIndex >= Iter->MaxIndex) {
-			if (!IndexMaxedOutPrinted) {
-				IndexMaxedOutPrinted = TRUE;
-				DEBUG((EFI_D_ERROR, "index maxed out. Line %d\n", __LINE__));
-			}
-		}
-                CurPfn = Iter->PfnArray[Iter->CurIndex];
-                NextPfn = Iter->PfnArray[Iter->CurIndex + 1];
-                AvailablePfns = NextPfn - CurPfn - 1;
+                /* The pair (CurIndex, CurIndex + 1) must be valid entries */
+                if (Iter->CurIndex + 1 >= Iter->MaxIndex) {
+                        printf ("index maxed out\n");
+                        BUG ("no bounce pages: idx %d max %d walk %lu rej %lu\n",
+                             Iter->CurIndex, Iter->MaxIndex,
+                             gWalkCalls, gWalkRejects);
+                        /* BUG halts the device and does not return */
+                }
+                CurPfn = PFN_VALUE (Iter->PfnArray[Iter->CurIndex]);
+                NextPfn = PFN_VALUE (Iter->PfnArray[Iter->CurIndex + 1]);
+                AvailablePfns = NextPfn > CurPfn ? NextPfn - CurPfn - 1 : 0;
         } while (!AvailablePfns);
 
-        Iter->CurBlock.BasePfn = Iter->PfnArray[Iter->CurIndex];
+        Iter->CurBlock.BasePfn = CurPfn;
         Iter->CurBlock.AvailablePfns = AvailablePfns;
         return 0;
 }
@@ -370,10 +406,16 @@ static UINT64 GetUnusedKernelPfn (VOID)
 static UINT64 GetUnusedPfn ()
 {
         UINT64 Pfn;
+        BOOLEAN Free;
 
         do {
                 Pfn = GetUnusedKernelPfn ();
-        } while (!CheckFreeRanges (Pfn << PAGE_SHIFT));
+                Free = CheckFreeRanges (Pfn << PAGE_SHIFT);
+                gWalkCalls++;
+                if (!Free) {
+                        gWalkRejects++;
+                }
+        } while (!Free);
 
         return Pfn;
 }
@@ -425,8 +467,84 @@ static INT32 PreallocateFreeRanges (VOID)
                          __LINE__, AllocAddr);
                         return Ret;
                 }
+                PreAddr[PreCount] = AllocAddr;
+                PreNum[PreCount] = NumPages;
+                PreCount++;
         }
         return 0;
+}
+
+/* Give back what PreallocateFreeRanges() took, for the fallback boot */
+static VOID FreePreallocated (VOID)
+{
+        while (PreCount > 0) {
+                PreCount--;
+                FreePages ((VOID *) PreAddr[PreCount], PreNum[PreCount]);
+        }
+}
+
+/* Page tables are copied after the image, one bounce page each (58 in a 1 GB image) */
+#define PAGE_TABLE_RESERVE 64
+
+/* Free pages in the pfn range [Lo, Hi) */
+static UINT64 FreePagesIn (UINT64 Lo, UINT64 Hi)
+{
+        UINT64 Start, End, Pages = 0;
+        INT32 Range;
+
+        for (Range = 0; Range < FreeRangeCount; Range++) {
+                Start = FreeRangeBuf[Range].Start >> PAGE_SHIFT;
+                End = FreeRangeBuf[Range].End >> PAGE_SHIFT;
+                if (Start < Lo) {
+                        Start = Lo;
+                }
+                if (End > Hi) {
+                        End = Hi;
+                }
+                if (Start < End) {
+                        Pages += End - Start;
+                }
+        }
+        return Pages;
+}
+
+/*
+ * Count the bounce pages the restore needs and compare with the pages
+ * FindNextAvailableBlock() can supply. Runs before any destination page is
+ * written, so a shortfall returns an error and the boot falls back normally.
+ */
+static INT32 CheckBounceCapacity (VOID)
+{
+        struct KernelPfnIterator *Iter = &KernelPfnIteratorObj;
+        UINT64 Index, Pfn;
+        UINT64 Entries = 0, Bounces = 0, Supply = 0, Tables, Need;
+
+        for (Index = 0; Index < Iter->MaxIndex; Index++) {
+                Pfn = PFN_VALUE (Iter->PfnArray[Index]);
+                if (!CheckFreeRanges (Pfn << PAGE_SHIFT)) {
+                        Entries++;
+                        if (!IS_ZERO_PFN (Iter->PfnArray[Index])) {
+                                Bounces++;
+                        }
+                }
+        }
+
+        /* Gaps FindNextAvailableBlock() walks, from pair (0,1) */
+        for (Index = 0; Index + 1 < Iter->MaxIndex; Index++) {
+                Supply += FreePagesIn (PFN_VALUE (Iter->PfnArray[Index]) + 1,
+                                       PFN_VALUE (Iter->PfnArray[Index + 1]));
+        }
+
+        /* Bounce tables: the first table is allocated up front */
+        Tables = Entries ? ((Entries + (ENTRIES_PER_TABLE) - 1) /
+                            (ENTRIES_PER_TABLE)) - 1 : 0;
+        /* Plus first table and zero page, then new TTBR0, stack, relocation */
+        Need = Bounces + Tables + 2 + 3 + PAGE_TABLE_RESERVE;
+        /* PreallocateFreeRanges() keeps this much back for UEFI */
+        Need += RESERVE_FREE_SIZE / PAGE_SIZE;
+
+        printf ("need %lu supply %lu\n", Need, Supply);
+        return Need > Supply ? -1 : 0;
 }
 
 /* Assumption: There is no overlap in the regions */
@@ -524,6 +642,19 @@ static INT32 GetConventionalMemoryRanges (VOID)
                                 ((UINTN)MemMap + DescriptorSize);
         }
         FreeRangeCount = IndexB;
+        {
+                UINT64 FreeTotal = 0, FreeLargest = 0, FreeSize;
+                INT32 R;
+                for (R = 0; R < FreeRangeCount; R++) {
+                        FreeSize = FreeRangeBuf[R].End - FreeRangeBuf[R].Start;
+                        FreeTotal += FreeSize;
+                        if (FreeSize > FreeLargest) {
+                                FreeLargest = FreeSize;
+                        }
+                }
+                printf ("free ranges total %lu MB, largest %lu MB\n",
+                        FreeTotal / (1024 * 1024), FreeLargest / (1024 * 1024));
+        }
         FreePool (MemMapPtr);
         return 0;
 }
@@ -617,7 +748,17 @@ typedef struct CmpBuffer {
         UINT8 *Buf;                          /* Contains decompressed data */
         INT32 RPos;                          /* Buffer's read position */
         INT32 WPos;                          /* Buffer's write position */
+        INT32 Cap;                           /* Flush threshold, 0 = none */
 }CmpBuffer;
+
+/* Decompressed units a data thread holds before copying them out */
+#define CMP_BUF_UNITS 4
+
+/* Where the pages held in a CmpBuffer go: position in the pfn list */
+typedef struct CmpFlush {
+        UINT64 *PfnIndex;
+        UINT64 *KernelPfnIndexes;
+}CmpFlush;
 
 /* DecInfo is used for handling uncompresse block for Meta Pages */
 static struct DecryptInfo DecInfo = {
@@ -700,17 +841,52 @@ static INT32 InitBlockArr (UINT8 **BlkArr)
         return 0;
 }
 
+/* Copy the pages decoded so far to their destinations and empty the buffer */
+static VOID FlushCmpBuf (struct CmpBuffer *CmpBuf, struct CmpFlush *Flush)
+{
+        UINT64 SrcPfn = (UINT64) (CmpBuf->Buf) >> PAGE_SHIFT, DstPfn;
+        INT32 Loop = CmpBuf->WPos / PAGE_SIZE;
+
+        while (Loop > 0) {
+                DstPfn = Flush->KernelPfnIndexes[*Flush->PfnIndex];
+                if (IS_ZERO_PFN (DstPfn)) {
+                        CopyZeroPageToDst (DstPfn);
+                } else {
+                        CopyPageToDst (SrcPfn, DstPfn);
+                        SrcPfn++;
+                        Loop--;
+                }
+                (*Flush->PfnIndex)++;
+        }
+        CmpBuf->WPos = 0;
+}
+
+/* Add a decompressed unit, flushing first when it would not fit */
+static VOID CmpAppend (struct CmpBuffer *CmpBuf, VOID *Src, INT64 Len,
+                       struct CmpFlush *Flush)
+{
+        if (Flush && CmpBuf->WPos + Len > CmpBuf->Cap) {
+                FlushCmpBuf (CmpBuf, Flush);
+        }
+        CopyMem (CmpBuf->Buf + CmpBuf->WPos, Src, Len);
+        CmpBuf->WPos += Len;
+}
+
 /* The Decompress_LZ4 function decompresses Nrpages pages from the Buff buffer
  * and stores the decompressed data in the CmpBuf.
  */
 static INT32 Decompress_LZ4 (UINT64 Offset, VOID *Buff, INT32 Nrpages,
                              INT32 *Rread, INT32 ThreadId,
                              struct DecryptInfo *DecInfo,
-                             struct CmpBuffer *CmpBuf
+                             struct CmpBuffer *CmpBuf,
+                             struct CmpFlush *Flush
                              )
 {
         struct DecryptData *Data = NULL;
         Data = AllocateZeroPool (sizeof (*Data));
+        if (!Data) {
+                return -1;
+        }
         Data->UNCLen = CMP_UNC_SIZE;
         UINT32 Cnt = 0, K = 0;
         UINT64 TByte = 0;
@@ -740,13 +916,13 @@ static INT32 Decompress_LZ4 (UINT64 Offset, VOID *Buff, INT32 Nrpages,
                                (CHAR8*) Data->Unc, Data->CMPLen, Data->UNCLen);
                 if (Data->Ret > 0) {
                         TByte += Data->Ret;
-                        CopyMem (CmpBuf->Buf, Data->Unc, Data->Ret);
-                        CmpBuf->WPos += Data->Ret;
+                        CmpAppend (CmpBuf, Data->Unc, Data->Ret, Flush);
                 } else {
                         printf (
                              "The decompression process for the data in thread \
                               %d failed at line %d \n", ThreadId, __LINE__
                         );
+                        FreePool (Data);
                         return -1;
                 }
         }
@@ -784,15 +960,15 @@ static INT32 Decompress_LZ4 (UINT64 Offset, VOID *Buff, INT32 Nrpages,
                                         Data->CMPLen, Data->UNCLen);
                         if (Data->Ret > 0) {
                                 TByte += Data->Ret;
-                                CopyMem (CmpBuf->Buf + CmpBuf->WPos, Data->Unc,
-                                                Data->Ret);
-                                CmpBuf->WPos += Data->Ret;
+                                CmpAppend (CmpBuf, Data->Unc, Data->Ret,
+                                           Flush);
                         } else {
                                 printf (
                                      "The decompression process for the data \
                                       in thread %d failed at line %d \n",
                                       ThreadId, __LINE__
                                 );
+                                FreePool (Data);
                                 return -1;
                         }
                 }
@@ -806,6 +982,7 @@ static INT32 Decompress_LZ4 (UINT64 Offset, VOID *Buff, INT32 Nrpages,
 
         CmpBuf->RPos += *Rread;
         DecInfo->TBytes += TByte;
+        FreePool (Data);
         return 0;
 }
 
@@ -858,7 +1035,8 @@ static INT32 MetaDecompress (UINT64 *Soffset, VOID *Buff, INT32 NrPages,
                 }
                 if (SwsuspHeader->Flags & ( 1 << 4 )) {
                         Ret = Decompress_LZ4 (*Soffset, Buff, NrPages + SMPage,
-                                        &Rread, RThreadId, DecInfo, CmpBuf);
+                                        &Rread, RThreadId, DecInfo, CmpBuf,
+                                        NULL);
                         printf ("Decompressing using LZ4 algorithm\n");
                 } else {
                         printf (
@@ -889,7 +1067,7 @@ static INT32 DataDecompress (UINT64 *Soffset, VOID *Buff, INT32 NrPages,
                              UINT64 *PfnIndex, UINT64 *KernelPfnIndexes
                              )
 {
-        UINT64 SrcPfn, DstPfn;
+        struct CmpFlush Flush;
         INT32 Loop = 0, Rread = 0;
         INT32 Ret;
 
@@ -918,26 +1096,16 @@ static INT32 DataDecompress (UINT64 *Soffset, VOID *Buff, INT32 NrPages,
                 Loop++;
         }
         Rread = (NrPages * PAGE_SIZE);
+        Flush.PfnIndex = PfnIndex;
+        Flush.KernelPfnIndexes = KernelPfnIndexes;
         CmpBuf->RPos = 0, CmpBuf->WPos = 0;
         Ret = Decompress_LZ4 (*Soffset, Buff, NrPages, &Rread, RThreadId,
-                        DecInfo, CmpBuf);
+                        DecInfo, CmpBuf, &Flush);
         if (Ret) {
             return -1;
         }
         *Soffset += NrPages;
-        SrcPfn = (UINT64) (CmpBuf->Buf) >> PAGE_SHIFT;
-        Loop = (CmpBuf->WPos) / PAGE_SIZE;
-        while (Loop > 0) {
-                DstPfn = KernelPfnIndexes[(*PfnIndex)];
-                if (IS_ZERO_PFN (DstPfn)) {
-                        CopyZeroPageToDst (DstPfn);
-                } else {
-                        CopyPageToDst (SrcPfn, DstPfn);
-                        SrcPfn++;
-                        Loop--;
-                }
-                (*PfnIndex)++;
-        }
+        FlushCmpBuf (CmpBuf, &Flush);
         return 0;
 }
 #endif
@@ -1006,6 +1174,7 @@ static VOID CopyZeroPageToDst (UINT64 DstPfn)
         } else {
                 KernIntf->Mutex->MutexAcquire (mx);
                 UpdateBounceEntry (DstPfn, ZeroPagePfn);
+                gZeroBounces++;
                 KernIntf->Mutex->MutexRelease (mx);
         }
 }
@@ -1870,13 +2039,14 @@ static INT32 ThreadConstructor (VOID *Arg, UINT64 *Offset, UINT64 *PfnOffset,
                     printf ("Memory alloc failed Line %d\n", __LINE__);
                     return -1;
                 }
-                Info->CmpBuf->Buf = AllocatePages (CMP_UNC_PAGES * NSlot);
+                Info->CmpBuf->Buf = AllocatePages (CMP_UNC_PAGES * CMP_BUF_UNITS);
                 if (!Info->CmpBuf->Buf) {
                     printf ("Memory alloc failed Line %d\n", __LINE__);
                     return -1;
                 } else {
                     Info->CmpBuf->RPos = 0;
                     Info->CmpBuf->WPos = 0;
+                    Info->CmpBuf->Cap = CMP_UNC_SIZE * CMP_BUF_UNITS;
                 }
 
                 Info->DecInfo =  AllocateZeroPool (sizeof (struct DecryptInfo));
@@ -2115,6 +2285,10 @@ static INT32 RestoreSnapshotImage (VOID)
                 Info[Iter1].DiskReadBuffer = AllocatePages (DISK_BUFFER_PAGES);
                 if (!Info[Iter1].DiskReadBuffer) {
                        printf ("Memory alloc failed Line %d\n", __LINE__);
+                       /* Give back the buffers already taken, or the fallback boot runs short */
+                       while (Iter1-- > 0) {
+                               FreePages (Info[Iter1].DiskReadBuffer, DISK_BUFFER_PAGES);
+                       }
                        return -1;
                 } else {
                         printf ("Disk buffer alloction at 0x%p - 0x%p\n",
@@ -2160,10 +2334,28 @@ static INT32 RestoreSnapshotImage (VOID)
                 goto err;
         }
 
-        Ret = PreallocateFreeRanges ();
+        /*
+         * Check before preallocating: nothing is held yet, so a failure
+         * here leaves UEFI with its free memory for the normal boot.
+         */
+        Ret = CheckBounceCapacity ();
         if (Ret < 0) {
-                printf ("Error allocating memory\n");
                 goto err;
+        }
+
+        Ret = PreallocateFreeRanges ();
+        if (Ret) {
+                printf ("Error allocating memory\n");
+                FreePreallocated ();
+                goto err;
+        }
+        {
+                UINT64 PreBytes = 0;
+                INT32 P;
+                for (P = 0; P < PreCount; P++) {
+                        PreBytes += PreNum[P] * PAGE_SIZE;
+                }
+                printf ("preallocated %lu MB\n", PreBytes / (1024 * 1024));
         }
 
         Bti->FirstTable = (struct BounceTable *)
@@ -2189,6 +2381,7 @@ static INT32 RestoreSnapshotImage (VOID)
                 if (Info[Iter1].Status != 0) {
                         printf ("error in restore_snapshot_image\n");
                         Ret = -1;
+                        FreePreallocated ();
                         goto err;
                 }
         }
@@ -2223,11 +2416,14 @@ static INT32 RestoreSnapshotImage (VOID)
 
         printf ("Image size = %lu MBs\n",
                 (NrCopyPages * PAGE_SIZE) / (1024 * 1024));
-        printf ("Time loading image (excluding bounce buffers) = %lu msecs\n",
+        printf ("Restore threads done, excl. final bounce copy = %lu msecs\n",
                 (GetTimerCountms () - StartMs));
+        printf ("Free-page search: candidates checked %lu, not free %lu\n",
+                gWalkCalls, gWalkRejects);
         printf ("Image restore Completed...\n");
-        printf ("Total bounced Pages = %d (%lu MBs)\n",
-                BouncedPages, (BouncedPages * PAGE_SIZE)/(1024 * 1024));
+        printf ("Bounce entries %lu, bounce pages %lu (%lu MBs)\n",
+                BouncedPages, BouncedPages - gZeroBounces,
+                ((BouncedPages - gZeroBounces) * PAGE_SIZE)/(1024 * 1024));
 err:
         for (Iter1 = 0; Iter1 < NUM_CORES; Iter1++) {
                 FreePages (Info[Iter1].DiskReadBuffer, DISK_BUFFER_PAGES);
