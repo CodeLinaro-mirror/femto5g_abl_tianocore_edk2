@@ -10,6 +10,7 @@
 #include <Library/DeviceInfo.h>
 #include <LinuxLoaderLib.h>
 #include <dice/android.h>
+#include <dice/cbor_reader.h>
 #include <dice/cbor_writer.h>
 #include <dice/ops.h>
 #include <dice/ops/trait/cose.h>
@@ -31,6 +32,11 @@
 
 /* Actual Size of BCC Configuration Descriptor field */
 #define BCC_CONFIG_DESCRIPTOR_TOTAL_SIZE 200
+
+/* DICE certificate and Android config descriptor labels. */
+#define DICE_CERT_CONFIG_DESCRIPTOR_LABEL       (-4670548)
+#define DICE_ANDROID_CONFIG_COMPONENT_INSTANCE_NAME_LABEL (-70007)
+#define DICE_ANDROID_CONFIG_SDV_BOOT_MODE_LABEL (-71006)
 
 /* Set of information required to derive DICE artifacts for the child node. */
 typedef struct BccChildParams {
@@ -71,6 +77,134 @@ STATIC size_t NextBccEncodedCDIsSize = 0;
 /* Data structure that holds details of root node and the parameters of
    the images that will be used to generated the final encoded BCC Artifacts */
 static BccRoot_t BccRoot;
+
+static DiceResult
+GetSdvBootModeAndComponentInstanceNameFromHandover (
+    const UINT8 *Handover, size_t HandoverSize, CHAR8 *SdvBootMode,
+    size_t SdvBootModeSize, CHAR8 *ComponentInstanceName,
+    size_t ComponentInstanceNameSize)
+{
+  const UINT8 *Cdi;
+  const UINT8 *Chain;
+  size_t ChainSize;
+  struct CborIn In;
+  size_t ChainItemCount;
+
+  if (Handover == NULL || SdvBootMode == NULL || SdvBootModeSize == 0 ||
+      ComponentInstanceName == NULL || ComponentInstanceNameSize == 0) {
+    return kDiceResultInvalidInput;
+  }
+
+  /* Locate the DICE chain, then select its final certificate. */
+  if (DiceAndroidHandoverParse (Handover, HandoverSize, &Cdi, &Cdi,
+                                &Chain, &ChainSize) != kDiceResultOk ||
+      Chain == NULL) {
+    return kDiceResultInvalidInput;
+  }
+
+  CborInInit (Chain, ChainSize, &In);
+  if (CborReadArray (&In, &ChainItemCount) != CBOR_READ_RESULT_OK ||
+      ChainItemCount < 2 ||
+      CborReadSkip (&In) != CBOR_READ_RESULT_OK) {
+    return kDiceResultInvalidInput;
+  }
+
+  for (size_t ChainPos = 1; ChainPos < ChainItemCount; ++ChainPos) {
+    size_t CertificateItemCount;
+    size_t PayloadSize;
+    const UINT8 *Payload;
+    struct CborIn Certificate;
+    size_t MapPairs;
+
+    if (ChainPos != ChainItemCount - 1) {
+      if (CborReadSkip (&In) != CBOR_READ_RESULT_OK) {
+        return kDiceResultInvalidInput;
+      }
+      continue;
+    }
+
+    if (CborReadArray (&In, &CertificateItemCount) != CBOR_READ_RESULT_OK ||
+        CertificateItemCount != 4 ||
+        CborReadSkip (&In) != CBOR_READ_RESULT_OK ||
+        CborReadSkip (&In) != CBOR_READ_RESULT_OK ||
+        CborReadBstr (&In, &PayloadSize, &Payload) != CBOR_READ_RESULT_OK ||
+        CborReadSkip (&In) != CBOR_READ_RESULT_OK) {
+      return kDiceResultInvalidInput;
+    }
+
+    /* The COSE payload contains the certificate map. */
+    CborInInit (Payload, PayloadSize, &Certificate);
+    if (CborReadMap (&Certificate, &MapPairs) != CBOR_READ_RESULT_OK) {
+      return kDiceResultInvalidInput;
+    }
+
+    for (size_t Pair = 0; Pair < MapPairs; ++Pair) {
+      INT64 Label;
+      size_t ConfigSize;
+      const UINT8 *Config;
+      struct CborIn ConfigIn;
+      size_t ConfigPairs;
+
+      if (CborReadInt (&Certificate, &Label) != CBOR_READ_RESULT_OK) {
+        return kDiceResultInvalidInput;
+      }
+      if (Label != DICE_CERT_CONFIG_DESCRIPTOR_LABEL) {
+        if (CborReadSkip (&Certificate) != CBOR_READ_RESULT_OK) {
+          return kDiceResultInvalidInput;
+        }
+        continue;
+      }
+
+      if (CborReadBstr (&Certificate, &ConfigSize, &Config) !=
+              CBOR_READ_RESULT_OK) {
+        return kDiceResultInvalidInput;
+      }
+      /* The config descriptor map contains the SDV profile fields. */
+      CborInInit (Config, ConfigSize, &ConfigIn);
+      if (CborReadMap (&ConfigIn, &ConfigPairs) != CBOR_READ_RESULT_OK) {
+        return kDiceResultInvalidInput;
+      }
+      for (size_t ConfigPair = 0; ConfigPair < ConfigPairs; ++ConfigPair) {
+        size_t ValueSize;
+        const char *Value;
+
+        if (CborReadInt (&ConfigIn, &Label) != CBOR_READ_RESULT_OK) {
+          return kDiceResultInvalidInput;
+        }
+        if (Label != DICE_ANDROID_CONFIG_COMPONENT_INSTANCE_NAME_LABEL &&
+            Label != DICE_ANDROID_CONFIG_SDV_BOOT_MODE_LABEL) {
+          if (CborReadSkip (&ConfigIn) != CBOR_READ_RESULT_OK) {
+            return kDiceResultInvalidInput;
+          }
+          continue;
+        }
+        if (CborReadTstr (&ConfigIn, &ValueSize, &Value) !=
+                CBOR_READ_RESULT_OK) {
+          return kDiceResultInvalidInput;
+        }
+        if (memchr (Value, '\0', ValueSize) != NULL) {
+          return kDiceResultInvalidInput;
+        }
+        if (Label == DICE_ANDROID_CONFIG_SDV_BOOT_MODE_LABEL) {
+          if (ValueSize >= SdvBootModeSize) {
+            return kDiceResultInvalidInput;
+          }
+          CopyMem (SdvBootMode, Value, ValueSize);
+          SdvBootMode[ValueSize] = '\0';
+        } else {
+          if (ValueSize >= ComponentInstanceNameSize) {
+            return kDiceResultInvalidInput;
+          }
+          CopyMem (ComponentInstanceName, Value, ValueSize);
+          ComponentInstanceName[ValueSize] = '\0';
+        }
+      }
+      break;
+    }
+  }
+
+  return kDiceResultOk;
+}
 
 /* API fetches BCC size from BCC service*/
 static EFI_STATUS
@@ -330,6 +464,18 @@ GetSWBccArtifacts (UINT8 *FinalEncodedBccArtifacts,
   // Copy device mode received from AVB
   BccRoot.Mode = BccParamsRecvdFromAVB.Mode;
 
+  if (Info->HasSdvDiceEnabled && Info->SdvDiceLeaf) {
+    if (GetSdvBootModeAndComponentInstanceNameFromHandover (
+            FinalEncodedBccArtifacts, *BccArtifactsValidSize,
+            BccParamsRecvdFromAVB.ChildImage.SdvBootMode,
+            sizeof (BccParamsRecvdFromAVB.ChildImage.SdvBootMode),
+            BccParamsRecvdFromAVB.ChildImage.ComponentInstanceName,
+            sizeof (BccParamsRecvdFromAVB.ChildImage.ComponentInstanceName)) !=
+        kDiceResultOk) {
+      DEBUG ((EFI_D_ERROR, "Failed to parse input SDV DICE fields\n"));
+    }
+  }
+
   // Finally select Config Descriptor fields to include in BCC input
   BccRoot.ChildImage.BccCfgDesc.configs =
       DICE_ANDROID_CONFIG_COMPONENT_NAME |
@@ -582,6 +728,18 @@ GetHWBccArtifacts (UINT8 *FinalEncodedBccArtifacts,
 
   // Copy device mode received from AVB
   BccRoot.Mode = BccParamsRecvdFromAVB.Mode;
+
+  if (Info->HasSdvDiceEnabled && Info->SdvDiceLeaf) {
+    if (GetSdvBootModeAndComponentInstanceNameFromHandover (
+            FinalEncodedBccArtifacts, *BccArtifactsValidSize,
+            BccParamsRecvdFromAVB.ChildImage.SdvBootMode,
+            sizeof (BccParamsRecvdFromAVB.ChildImage.SdvBootMode),
+            BccParamsRecvdFromAVB.ChildImage.ComponentInstanceName,
+            sizeof (BccParamsRecvdFromAVB.ChildImage.ComponentInstanceName)) !=
+        kDiceResultOk) {
+      DEBUG ((EFI_D_ERROR, "Failed to parse input SDV DICE fields\n"));
+    }
+  }
 
   // Finally select Config Descriptor fields to include in BCC input
   BccRoot.ChildImage.BccCfgDesc.configs =
