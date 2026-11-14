@@ -102,6 +102,7 @@
   gQcomTokenSpaceGuid
   gBlockIoRefreshGuid
   gEfiNvme0Guid
+  gEfiSpiNor0Guid
 
 [FixedPcd]
   gQcomTokenSpaceGuid.EnableMdtpSupport
