@@ -20,10 +20,11 @@
 STATIC Object gAppObj = Object_NULL;
 
 /**
-  Load the FSP TA from the pkcs11, pkcs11_b, or fspapp partition via QSEECom.
+  Load the FSP TA from the pkcs11, pkcs11_b, fspapp, or fspapp_b partition
+  via QSEECom.
 
-  It locates the QSEECom protocol and tries each partition in order,
-  returning as soon as one loads the TA successfully.
+  It locates the QSEECom protocol and tries each partition in the order
+  listed below, returning as soon as one loads the TA successfully.
 
   @retval EFI_SUCCESS           TA loaded successfully.
   @retval EFI_NOT_FOUND         QSEECom protocol not present in the system.
@@ -40,7 +41,8 @@ FspLoadApp (
   STATIC CHAR8 *CONST PartitionNames[] = {
     "pkcs11",
     "pkcs11_b",
-    "fspapp"
+    "fspapp",
+    "fspapp_b"
   };
   EFI_STATUS             Status          = EFI_DEVICE_ERROR;
   QCOM_QSEECOM_PROTOCOL *QseeComProtocol = NULL;
@@ -80,8 +82,8 @@ FspLoadApp (
   }
 
   DEBUG ((EFI_D_ERROR,
-          "FspLoadApp: Could not load FSP TA from pkcs11, pkcs11_b, or "
-          "fspapp partition: %r\n", Status));
+          "FspLoadApp: Could not load FSP TA from pkcs11, pkcs11_b, "
+          "fspapp, fspapp_b partition: %r\n", Status));
 
   return Status;
 }
@@ -90,7 +92,7 @@ FspLoadApp (
   Load the FSP TA and acquire its SMCInvoke Object handle
 
   Steps:
-    1. Calls FspLoadApp() to load the TA from the pkcs11 partition
+    1. Calls FspLoadApp() to load the TA from a supported partition
     2. Locates the SCM protocol
     3. Calls ScmGetClientEnv / IClientEnvOpen / IAppClientGetAppObject
        to obtain the TA Object handle stored in the module-level gAppObj
