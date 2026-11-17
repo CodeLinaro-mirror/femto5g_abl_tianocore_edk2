@@ -54,6 +54,7 @@
 #include <Library/PartialGoods.h>
 
 #include "AutoGen.h"
+#include "BootStats.h"
 #include "DeviceInfo.h"
 #include "UpdateCmdLine.h"
 #include "Recovery.h"
@@ -145,6 +146,12 @@ STATIC CHAR8 *HfiCoreStr = " msm_hfi_core.dbg_mode=";
 STATIC CHAR8 GpuCmdLine[MAX_GPU_CMD_LINE];
 STATIC UINTN GpuCmdLineLen = sizeof (GpuCmdLine);
 
+#ifdef ENABLE_BOOT_STATS
+STATIC CONST CHAR8 *PreAblTimeStr = " androidboot.boottime=";
+#define MAX_PRE_ABL_TIME_CMD_LEN 192
+STATIC CHAR8 PreAblTimeVal[MAX_PRE_ABL_TIME_CMD_LEN];
+#endif
+
 #define MAX_AUDIO_CMD_LENGTH 64
 STATIC CHAR8 AudioFrameWork[MAX_AUDIO_FW_LENGTH];
 STATIC UINT32 AudioFWLen;
@@ -165,6 +172,8 @@ STATIC CHAR8 *AndroidBootForceNormalBoot =
 CHAR8 BootForceNormalBoot = '0';
 STATIC CONST CHAR8 *AndroidBootFstabSuffix =
                                       " androidboot.fstab_suffix=";
+STATIC CONST CHAR8 *AndroidBootIsSdCardBoot =
+                                      " androidboot.is_sdcard_boot=1";
 STATIC CHAR8 *FstabSuffixEmmc = "emmc";
 STATIC CHAR8 *FstabSuffixNvme = "nvme";
 STATIC CHAR8 *FstabSuffixDefault = "default";
@@ -195,7 +204,6 @@ LIST_ENTRY *BootConfigListHead = NULL;
 #define GVMINFO_MAGIC "GVMINFO!"
 #define MAX_GVMINFO_SIZE 512
 #define GVMINFO_MAGIC_SIZE 8
-#define MAX_AUDIO_FW 4
 #define MAX_USER_CMD_LINE 256
 
 typedef struct {
@@ -574,6 +582,11 @@ LoadGvmInfo (VOID)
   UINT32 ImageSize = MAX_GVMINFO_SIZE;
 
   ImageBuffer = AllocateZeroPool (ImageSize);
+  if (ImageBuffer == NULL) {
+    DEBUG ((EFI_D_ERROR, "Failed to allocate memory for GvmInfo\n"));
+    return EFI_OUT_OF_RESOURCES;
+  }
+
   Status = LoadImageFromPartition (ImageBuffer, &ImageSize,
     (CHAR16 *)L"gvminfo");
   if (Status != EFI_SUCCESS) {
@@ -633,7 +646,7 @@ GetAudioFrameWork (CHAR8 *FrameWork, UINT32* Length)
       Status = ReadAudioFrameWork (&Src, Length);
       if (Status == EFI_SUCCESS) {
          if (*Length) {
-            AsciiStrCpyS (FrameWork, *Length, Src);
+            AsciiStrnCpyS (FrameWork, MAX_AUDIO_FW_LENGTH, Src, *Length);
          }
       }
       return;
@@ -643,7 +656,12 @@ GetAudioFrameWork (CHAR8 *FrameWork, UINT32* Length)
   GvmInfoBufHdr = (GvmInfoHdr *)pGvmInfo;
   *Length = GvmInfoBufHdr->AudioFrameworkSize;
   if (*Length) {
-    AsciiStrnCpyS (FrameWork, MAX_AUDIO_FW,
+    if (*Length >= MAX_AUDIO_FW_LENGTH) {
+      DEBUG ((EFI_D_ERROR, "AudioFrameworkSize (%u) exceeds buffer, clamping\n",
+              *Length));
+      *Length = MAX_AUDIO_FW_LENGTH - 1;
+    }
+    AsciiStrnCpyS (FrameWork, MAX_AUDIO_FW_LENGTH,
                    &pGvmInfo[GvmInfoBufHdr->HeaderSize], *Length);
     DEBUG ((EFI_D_INFO, "Audio FrameWork: %a\n", FrameWork));
   } else {
@@ -717,6 +735,8 @@ GetSystemPath (CHAR8 **SysPath, BOOLEAN MultiSlotBoot, BOOLEAN BootIntoRecovery,
 
   if (!AsciiStrCmp ("EMMC", RootDevStr)) {
     AsciiSPrint (*SysPath, MAX_PATH_SIZE, " %a=/dev/mmcblk0p%d", Key, Index);
+  } else if (!AsciiStrCmp ("SD", RootDevStr)) {
+    AsciiSPrint (*SysPath, MAX_PATH_SIZE, " %a=/dev/mmcblk1p%d", Key, Index);
   } else if (!AsciiStrCmp ("NAND", RootDevStr)) {
     /* NAND is being treated as GPT partition, hence reduce the index by 1 as
      * PartitionIndex (0) should be ignored for correct mapping of partition.
@@ -859,6 +879,8 @@ GetSystemPathByPname (CHAR8 **SysPath, BOOLEAN MultiSlotBoot,
 
   if (!AsciiStrCmp ("EMMC", RootDevStr)) {
     AsciiSPrint (*SysPath, MAX_PATH_SIZE, " %a=/dev/mmcblk0p%d", Key, Index);
+  } else if (!AsciiStrCmp ("SD", RootDevStr)) {
+    AsciiSPrint (*SysPath, MAX_PATH_SIZE, " %a=/dev/mmcblk1p%d", Key, Index);
   } else if (!AsciiStrCmp ("UFS", RootDevStr)) {
     AsciiSPrint (*SysPath, MAX_PATH_SIZE, " %a=/dev/sd%c%d",
                  Key,
@@ -2307,7 +2329,9 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
                  CmdLineLen,
                  BootConfigLen);
   GetRootDeviceType (RootDevStr, BOOT_DEV_NAME_SIZE_MAX);
-  if (!AsciiStriCmp (FstabSuffixEmmc, RootDevStr)) {
+  if (GetBootStorageFstabSuffix () != NULL) {
+    Param.FstabSuffix = (CHAR8 *)GetBootStorageFstabSuffix ();
+  } else if (!AsciiStriCmp (FstabSuffixEmmc, RootDevStr)) {
     Param.FstabSuffix = FstabSuffixEmmc;
   } else if (!AsciiStriCmp (FstabSuffixNvme, RootDevStr)) {
     Param.FstabSuffix = FstabSuffixNvme;
@@ -2322,6 +2346,17 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
   ADD_PARAM_LEN (BootConfigFlag, AsciiStrLen (Param.FstabSuffix),
                  CmdLineLen,
                  BootConfigLen);
+
+  if (IsSdBootStorage ()) {
+    ParamLen = AsciiStrLen (AndroidBootIsSdCardBoot);
+    BootConfigFlag = IsAndroidBootParam (AndroidBootIsSdCardBoot, ParamLen,
+                                         HeaderVersion);
+    ADD_PARAM_LEN (BootConfigFlag, ParamLen,
+                   CmdLineLen,
+                   BootConfigLen);
+    AddtoBootConfigList (BootConfigFlag, AndroidBootIsSdCardBoot, NULL,
+                         BootConfigListHead, ParamLen, 0);
+  }
 
   Status = GetCompleteDdrSize(&FullDdrSize);
   if (Status == EFI_SUCCESS) {
@@ -2463,6 +2498,21 @@ UpdateCmdLine (BootParamlist *BootParamlistPtr,
   }
 #endif/*if TARGET_BOARD_TYPE_AUTO*/
 
+#ifdef ENABLE_BOOT_STATS
+  BootStatsGetPreAblTime (PreAblTimeVal,
+                                       sizeof (PreAblTimeVal));
+  if (PreAblTimeVal[0] != '\0') {
+    ParamLen = AsciiStrLen (PreAblTimeStr);
+    BootConfigFlag = IsAndroidBootParam (PreAblTimeStr, ParamLen,
+                                          HeaderVersion);
+    ADD_PARAM_LEN (BootConfigFlag, ParamLen, CmdLineLen, BootConfigLen);
+    ADD_PARAM_LEN (BootConfigFlag, AsciiStrLen (PreAblTimeVal),
+                   CmdLineLen, BootConfigLen);
+    AddtoBootConfigList (BootConfigFlag, PreAblTimeStr,
+                         PreAblTimeVal, BootConfigListHead,
+                         ParamLen, AsciiStrLen (PreAblTimeVal));
+  }
+#endif
   /* 1 extra byte for NULL */
   CmdLineLen += 1;
 
