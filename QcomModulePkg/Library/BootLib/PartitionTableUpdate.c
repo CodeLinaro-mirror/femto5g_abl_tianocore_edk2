@@ -150,6 +150,7 @@ VOID UpdatePartitionEntries (VOID)
                                    PartitionInfo->Info.Gpt.PartitionName));
         }
         PtnEntries[Index].lun = i;
+        PtnEntries[Index].StorageType = Ptable[i].StorageType;
         continue;
       }
 
@@ -157,6 +158,7 @@ VOID UpdatePartitionEntries (VOID)
       DEBUG ((EFI_D_VERBOSE, "[%a] Partition name is %s\n",
                     __func__, PartEntry->PartitionName));
       PtnEntries[Index].lun = i;
+      PtnEntries[Index].StorageType = Ptable[i].StorageType;
     }
   }
   /* Back up the ptn entries */
@@ -194,19 +196,43 @@ GetStorageHandle (INT32 Lun, HandleInfo *BlockIoHandle, UINT32 *MaxHandles)
   HandleFilter.PartitionType = NULL;
   HandleFilter.VolumeName = NULL;
 
+  if (IsSdBootStorage ()) {
+    HandleFilter.RootDeviceType = &gEfiSdRemovableGuid;
+    Attribs = ApplySdBootStorageSelection (Attribs, &HandleFilter);
+    Status =
+        GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "Error getting block IO handle for SD\n"));
+    }
+    return Status;
+  }
+
   if (Lun == NO_LUN) {
     HandleFilter.RootDeviceType = &gEfiEmmcUserPartitionGuid;
     Status =
         GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
-    if (EFI_ERROR (Status)) {
+    if (EFI_ERROR (Status) ||
+        *MaxHandles == 0) {
+      Attribs = 0;
+      Attribs |= BLK_IO_SEL_MATCH_ROOT_DEVICE;
       HandleFilter.RootDeviceType = &gEfiNvme0Guid;
       Status =
         GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
-      if (EFI_ERROR (Status)) {
+      if (EFI_ERROR (Status) ||
+         *MaxHandles == 0) {
         DEBUG ((EFI_D_ERROR,
-               "Error getting block IO handle for Emmc and Nvme\n"));
-        return Status;
+               "Error getting block IO handle for Emmc and Nvme: %r\n", Status));
+        return EFI_NOT_FOUND;
       }
+    }
+  } else if (Lun == NO_LUN_SPINOR) {
+    Attribs = BLK_IO_SEL_MATCH_ROOT_DEVICE;
+    HandleFilter.RootDeviceType = &gEfiSpiNor0Guid;
+    Status = GetBlkIOHandles (Attribs, &HandleFilter, BlockIoHandle, MaxHandles);
+    if (EFI_ERROR (Status) ||
+        *MaxHandles == 0) {
+      DEBUG ((EFI_D_ERROR, "Error getting block IO handle for Spinor\n"));
+      return EFI_NOT_FOUND;
     }
   } else {
     HandleFilter.RootDeviceType = &LunGuids[Lun];
@@ -289,10 +315,14 @@ VOID UpdatePartitionAttributes (UINT32 UpdateType)
     return;
   }
 
+  /* First, update the partition table for the primary storage. */
   GetRootDeviceType (BootDeviceType, BOOT_DEV_NAME_SIZE_MAX);
-  for (Lun = 0; Lun < MaxLuns; Lun++) {
+  for (Lun = 0; Lun < MaxLuns - GetMaxSpinorNum (); Lun++) {
+    MaxHandles = MAX_HANDLEINF_LST_SIZE;
 
-    if (!AsciiStrnCmp (BootDeviceType, "EMMC", AsciiStrLen ("EMMC")) ||
+    if (IsSdBootStorage ()) {
+      Status = GetStorageHandle (NO_LUN, BlockIoHandle, &MaxHandles);
+    } else if (!AsciiStrnCmp (BootDeviceType, "EMMC", AsciiStrLen ("EMMC")) ||
         !AsciiStrnCmp (BootDeviceType, "NVME", AsciiStrLen ("NVME"))) {
       Status = GetStorageHandle (NO_LUN, BlockIoHandle, &MaxHandles);
     } else if (!AsciiStrnCmp (BootDeviceType, "UFS", AsciiStrLen ("UFS"))) {
@@ -366,6 +396,13 @@ VOID UpdatePartitionAttributes (UINT32 UpdateType)
       PtnEntriesPtr = Ptn_Entries;
 
       for (i = 0; i < PartitionCount; i++) {
+        /* Only updates the primary storage, the spinor attributes will be
+         * updated in UpdateSpinorPartitionAttributes.
+         */
+        if (CompareGuid (&PtnEntries[i].StorageType, &gEfiSpiNor0Guid)) {
+          continue;
+        }
+
         InMemPtnEnt = (struct PartitionEntry *)PtnEntriesPtr;
         /*If GUID is not present, then it is BlkIo Handle of the Lun. Skip*/
         if (!(PtnEntries[i].PartEntry.PartitionTypeGUID.Data1)) {
@@ -493,6 +530,15 @@ VOID UpdatePartitionAttributes (UINT32 UpdateType)
     }
     FreePool (GptHdrPtr);
     GptHdrPtr = NULL;
+  }
+
+  /* Update the spinor attributes */
+  if (SpinorSlotSyncEnabled ()) {
+    Status = UpdateSpinorPartitionAttributes (GetCurrentSlotSuffix ().Suffix,
+                                              UpdateType);
+    if (EFI_ERROR (Status)) {
+      DEBUG ((EFI_D_ERROR, "Could not update spinor attributes: %r\n", Status));
+    }
   }
 
 Exit:
@@ -712,6 +758,26 @@ EnumeratePartitions (VOID)
   Ptable[0].MaxHandles = ARRAY_SIZE (Ptable[0].HandleInfoList);
   HandleFilter.PartitionType = NULL;
   HandleFilter.VolumeName = NULL;
+
+  if (IsSdBootStorage ()) {
+    Attribs = ApplySdBootStorageSelection (Attribs, &HandleFilter);
+    Ptable[0].MaxHandles = ARRAY_SIZE (Ptable[0].HandleInfoList);
+
+    Status = GetBlkIOHandles (Attribs, &HandleFilter,
+                              &Ptable[0].HandleInfoList[0],
+                              &Ptable[0].MaxHandles);
+    if (Status == EFI_SUCCESS &&
+        Ptable[0].MaxHandles > 0) {
+      MaxLuns = 1;
+      DEBUG ((EFI_D_INFO, "Selected SD boot storage: %u handles\n",
+              Ptable[0].MaxHandles));
+      return Status;
+    }
+
+    DEBUG ((EFI_D_ERROR, "Error getting block IO handle for SD\n"));
+    return EFI_ERROR (Status) ? Status : EFI_NOT_FOUND;
+  }
+
 #ifdef AUTO_VIRT_ABL
   HandleFilter.RootDeviceType = &gVirtioMmioTransportGuid;
 #else
@@ -727,6 +793,7 @@ EnumeratePartitions (VOID)
    */
   if (Status == EFI_SUCCESS &&
       Ptable[0].MaxHandles > 0) {
+    Ptable[0].StorageType = *HandleFilter.RootDeviceType;
     MaxLuns = 1;
     return Status;
   }
@@ -741,6 +808,7 @@ EnumeratePartitions (VOID)
                        &Ptable[0].MaxHandles);
   if (Status == EFI_SUCCESS &&
       Ptable[0].MaxHandles > 0) {
+    Ptable[0].StorageType = gEfiEmmcUserPartitionGuid;
     MaxLuns = 1;
     return Status;
   }
@@ -769,6 +837,7 @@ EnumeratePartitions (VOID)
         continue;
       }
       if (Ptable[i].MaxHandles > 0) {
+        Ptable[i].StorageType = LunGuids[i];
         IsUFSPresent = TRUE;
       }
     }
@@ -794,7 +863,8 @@ EnumeratePartitions (VOID)
       GetBlkIOHandles (Attribs, &HandleFilter, &Ptable[MaxLuns].HandleInfoList[0],
                       &Ptable[MaxLuns].MaxHandles);
     if (Status == EFI_SUCCESS &&
-      Ptable[MaxLuns].MaxHandles > 0) {
+        Ptable[MaxLuns].MaxHandles > 0) {
+      Ptable[MaxLuns].StorageType = gEfiNvme0Guid;
       MaxLuns += 1;
     }
   }
@@ -802,6 +872,16 @@ EnumeratePartitions (VOID)
   if (!MaxLuns) {
     DEBUG ((EFI_D_ERROR, "Error populating block IO handles\n"));
     return EFI_NOT_FOUND;
+  }
+
+  /* Append the spinor partition table to the primary storage partition table */
+  if (SpinorSlotSyncEnabled ()) {
+    Status = EnumerateSpinorPartitions (&Ptable[MaxLuns]);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    } else {
+      MaxLuns += 1;
+    }
   }
 
   return Status;
@@ -1059,7 +1139,9 @@ PatchGpt (INT32 Lun, UINT8 *Gpt,
       (PrimaryGptHeader + BlkSz + TotalPart * PARTITION_ENTRY_SIZE);
   }
 
-  if (!Lun || Lun == NO_LUN) {
+  if (!Lun ||
+      Lun == NO_LUN ||
+      Lun == NO_LUN_SPINOR) {
     LastPartOffset =
       (TotalPart - 1) * PARTITION_ENTRY_SIZE + PARTITION_ENTRY_LAST_LBA;
   } else {
@@ -2177,7 +2259,8 @@ ValidateSlotGuids (Slot *BootableSlot)
         return EFI_DEVICE_ERROR;
       }
     }
-  } else if (!AsciiStrnCmp (BootDeviceType, "EMMC", AsciiStrLen ("EMMC")) ||
+  } else if (IsSdBootStorage () ||
+           !AsciiStrnCmp (BootDeviceType, "EMMC", AsciiStrLen ("EMMC")) ||
            !AsciiStrnCmp (BootDeviceType, "NVME", AsciiStrLen ("NVME"))) {
   } else {
     DEBUG ((EFI_D_ERROR, "Unsupported Device Type\n"));

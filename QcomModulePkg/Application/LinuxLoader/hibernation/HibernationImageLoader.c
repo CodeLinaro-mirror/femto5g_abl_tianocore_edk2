@@ -327,13 +327,17 @@ static VOID InitKernelPfnIterator (UINT64 *Array)
 static INT32 FindNextAvailableBlock (struct KernelPfnIterator *Iter)
 {
         UINT32 AvailablePfns;
+        static BOOLEAN IndexMaxedOutPrinted = FALSE;
 
         do {
                 UINT64 CurPfn, NextPfn;
                 Iter->CurIndex++;
                 if (Iter->CurIndex >= Iter->MaxIndex) {
-                        BUG ("index maxed out. Line %d\n", __LINE__);
-                }
+			if (!IndexMaxedOutPrinted) {
+				IndexMaxedOutPrinted = TRUE;
+				DEBUG((EFI_D_ERROR, "index maxed out. Line %d\n", __LINE__));
+			}
+		}
                 CurPfn = Iter->PfnArray[Iter->CurIndex];
                 NextPfn = Iter->PfnArray[Iter->CurIndex + 1];
                 AvailablePfns = NextPfn - CurPfn - 1;
@@ -537,7 +541,7 @@ static INT32 VerifySwapPartition (VOID)
         EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
         EFI_HANDLE *Handle = NULL;
 
-        Status = PartitionGetInfo (SWAP_PARTITION_NAME, &BlockIo, &Handle);
+        Status = PartitionGetInfo (SWAP_PARTITION_NAME, NULL, &BlockIo, &Handle);
         if (Status != EFI_SUCCESS) {
                 return Status;
         }
