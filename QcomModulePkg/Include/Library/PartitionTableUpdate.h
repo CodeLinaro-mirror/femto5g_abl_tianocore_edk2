@@ -158,6 +158,15 @@ table in the respective position mentioned below.
 #define MAX_SLOTS 2
 #define MAX_LUNS 8
 #define NO_LUN -1
+#define NO_LUN_SPINOR -2
+
+#ifdef ENABLE_SPINOR_SLOT_SYNC
+/* Multi-storage: UFS + NVMe + Spinor */
+#define MAX_PTABLE_NUM (MAX_LUNS + 1 + 1)
+#else
+/* Multi-storage: UFS + NVMe */
+#define MAX_PTABLE_NUM (MAX_LUNS + 1)
+#endif
 
 #define GET_LWORD_FROM_BYTE(x)                                                 \
   ((UINT32) * (x) | ((UINT32) * (x + 1) << 8) | ((UINT32) * (x + 2) << 16) |   \
@@ -191,9 +200,10 @@ table in the respective position mentioned below.
 
 struct StoragePartInfo {
   HandleInfo HandleInfoList[MAX_NUM_PARTITIONS];
+  EFI_GUID StorageType;
   UINT32 MaxHandles;
 };
-extern struct StoragePartInfo Ptable[MAX_LUNS];
+extern struct StoragePartInfo Ptable[MAX_PTABLE_NUM];
 
 typedef struct {
   CHAR16 Suffix[MAX_SLOT_SUFFIX_SZ];
@@ -218,6 +228,7 @@ struct GptHeaderData {
 
 struct PartitionEntry {
   EFI_PARTITION_ENTRY PartEntry;
+  EFI_GUID StorageType;
   UINT32 lun;
 };
 extern struct PartitionEntry PtnEntries[MAX_NUM_PARTITIONS];
@@ -267,4 +278,8 @@ BOOLEAN SpinorSlotSyncEnabled (VOID);
 EFI_STATUS ReadSpinorActiveSlot (Slot *ActiveSlot);
 EFI_STATUS SetSpinorActiveSlot (Slot *NewSlot);
 VOID CheckAndRestoreSlotConsistency (VOID);
+UINT32 GetMaxSpinorNum (VOID);
+EFI_STATUS EnumerateSpinorPartitions (IN OUT struct StoragePartInfo *Ptable);
+EFI_STATUS UpdateSpinorPartitionAttributes (IN CONST CHAR16 *TargetSuffix,
+                                            IN UINT32 UpdateType);
 #endif
