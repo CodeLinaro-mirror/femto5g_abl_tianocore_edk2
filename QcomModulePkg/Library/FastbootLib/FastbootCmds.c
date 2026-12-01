@@ -225,6 +225,7 @@ typedef struct {
 typedef struct {
   CHAR16 PartitionName[MAX_GPT_NAME_SIZE];
   UINT32 PartitionSize;
+  EFI_GUID StorageType;
   UINT8 *FlashDataBuffer;
   UINT64 FlashNumDataBytes;
 } FlashInfo;
@@ -385,14 +386,33 @@ VOID PartitionDump (VOID)
   }
 }
 
+STATIC BOOLEAN
+IsUfsLunGuid (CONST EFI_GUID *Guid)
+{
+  UINTN i;
+
+  STATIC CONST EFI_GUID *CONST LunGuids[] = {
+    &gEfiUfsLU0Guid, &gEfiUfsLU1Guid, &gEfiUfsLU2Guid, &gEfiUfsLU3Guid,
+    &gEfiUfsLU4Guid, &gEfiUfsLU5Guid, &gEfiUfsLU6Guid, &gEfiUfsLU7Guid,
+  };
+  for (i = 0; i < ARRAY_SIZE (LunGuids); i++) {
+    if (CompareGuid (Guid, LunGuids[i])) {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
 EFI_STATUS
 PartitionGetInfo (IN CHAR16 *PartitionName,
+                  IN EFI_GUID *StorageType,
                   OUT EFI_BLOCK_IO_PROTOCOL **BlockIo,
                   OUT EFI_HANDLE **Handle)
 {
-  EFI_STATUS Status;
+  EFI_STATUS Status = EFI_SUCCESS;
   EFI_PARTITION_ENTRY *PartEntry = NULL;
   EFI_PARTITION_INFO_PROTOCOL  *PartitionInfo = NULL;
+  EFI_GUID LocalGuid = {0};
   CHAR16* PartNamePtr = NULL;
   UINT16 i;
   UINT32 j;
@@ -407,8 +427,40 @@ PartitionGetInfo (IN CHAR16 *PartitionName,
     LunStart = Lun;
     LunEnd = Lun + 1;
   }
+
+  if (!StorageType ||
+      IsZeroGuid (StorageType)) {
+    /* Get the primary storage GUID by default when StorageType is NULL */
+    Status = GetStorageType (&LocalGuid, NULL, (INT32)LunStart);
+    if (EFI_ERROR (Status) ||
+        IsZeroGuid (&LocalGuid)) {
+      return EFI_NOT_FOUND;
+    }
+    StorageType = &LocalGuid;
+  }
+
   for (i = LunStart; i < LunEnd; i++) {
     for (j = 0; j < Ptable[i].MaxHandles; j++) {
+      /* Skip this Ptable entry if the storage type does not match.
+       *
+       * For non-UFS storage (eMMC, NVMe, SpiNor), an exact GUID match is
+       * required to distinguish between storage types.
+       *
+       * For UFS, each LUN has its own GUID (gEfiUfsLU0Guid..gEfiUfsLU7Guid),
+       * but all LUNs belong to the same physical device. A partition search
+       * specifying UFS (e.g. "fastboot flash super") must scan all LUNs,
+       * because different partitions may reside on different LUNs (e.g. "xbl"
+       * on LU0, "super" on LU5). Therefore any two UFS LUN GUIDs are treated
+       * as the same storage family and are not skipped.
+       *
+       * Skip condition: GUIDs differ AND they are not both UFS LUN GUIDs.
+       * Keep condition: GUIDs match exactly OR both are UFS LUN GUIDs.
+       */
+      if (!CompareGuid (&Ptable[i].StorageType, StorageType) &&
+          !(IsUfsLunGuid (&Ptable[i].StorageType) &&
+            IsUfsLunGuid (StorageType))) {
+        continue;
+      }
       Status =
           gBS->HandleProtocol (Ptable[i].HandleInfoList[j].Handle,
                                &gEfiPartitionRecordGuid, (VOID **)&PartEntry);
@@ -859,6 +911,7 @@ STATIC
 EFI_STATUS
 HandleSparseImgFlash (IN CHAR16 *PartitionName,
                       IN UINT32 PartitionMaxSize,
+                      IN EFI_GUID *StorageType,
                       IN VOID *Image,
                       IN UINT64 sz)
 {
@@ -875,7 +928,7 @@ HandleSparseImgFlash (IN CHAR16 *PartitionName,
 
   SparseImgData.ImageEnd = (UINT64)Image + sz;
   /* Caller to ensure that the partition is present in the Partition Table*/
-  Status = PartitionGetInfo (PartitionName,
+  Status = PartitionGetInfo (PartitionName, StorageType,
                              &(SparseImgData.BlockIo),
                              &(SparseImgData.Handle));
 
@@ -1112,6 +1165,7 @@ STATIC
 EFI_STATUS
 HandleRawImgFlash (IN CHAR16 *PartitionName,
                    IN UINT32 PartitionMaxSize,
+                   IN EFI_GUID *StorageType,
                    IN VOID *Image,
                    IN UINT64 Size)
 {
@@ -1138,7 +1192,7 @@ HandleRawImgFlash (IN CHAR16 *PartitionName,
     HasSlot = GetPartitionHasSlot (PartitionName, PartitionMaxSize, SlotSuffix,
                                    MAX_SLOT_SUFFIX_SZ);
 
-  Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+  Status = PartitionGetInfo (PartitionName, StorageType, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS) {
 #ifdef NAND_UBI_VOLUME_FLASHING_ENABLED
     DEBUG ((EFI_D_ERROR, "[%s] Partition Not Found - trying volume\n",
@@ -1187,6 +1241,7 @@ EFI_STATUS
 HandleUbiImgFlash (
   IN CHAR16  *PartitionName,
   IN UINT32 PartitionMaxSize,
+  IN EFI_GUID *StorageType,
   IN VOID   *Image,
   IN UINT64   Size)
 {
@@ -1214,7 +1269,7 @@ HandleUbiImgFlash (
     DEBUG ((EFI_D_VERBOSE, "Partition has slot=%d\n", HasSlot));
   }
 
-  Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+  Status = PartitionGetInfo (PartitionName, StorageType, &BlockIo, &Handle);
   if (EFI_ERROR (Status)) {
     DEBUG ((EFI_D_ERROR, "Unable to get Parition Info\n"));
     return Status;
@@ -1267,6 +1322,7 @@ STATIC
 EFI_STATUS
 HandleMetaImgFlash (IN CHAR16 *PartitionName,
                     IN UINT32 PartitionMaxSize,
+                    IN EFI_GUID *StorageType,
                     IN VOID *Image,
                     IN UINT64 Size)
 {
@@ -1355,6 +1411,7 @@ HandleMetaImgFlash (IN CHAR16 *PartitionName,
 
     Status = HandleRawImgFlash (
         PartitionNameFromMeta, ARRAY_SIZE (PartitionNameFromMeta),
+        StorageType,
         (void *)Image + img_header_entry[i].start_offset,
         img_header_entry[i].size);
     if (Status != EFI_SUCCESS) {
@@ -1372,13 +1429,14 @@ HandleMetaImgFlash (IN CHAR16 *PartitionName,
 
 /* Erase partition */
 STATIC EFI_STATUS
-FastbootErasePartition (IN CHAR16 *PartitionName)
+FastbootErasePartition (IN CHAR16 *PartitionName,
+                        IN EFI_GUID *StorageType)
 {
   EFI_STATUS Status;
   EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
   EFI_HANDLE *Handle = NULL;
 
-  Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+  Status = PartitionGetInfo (PartitionName, StorageType, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS)
     return Status;
   if (!BlockIo) {
@@ -1418,6 +1476,7 @@ SparseImgFlashThread (VOID* Arg)
 
   HandleSparseImgFlash (ThreadFlashInfo->PartitionName,
           ThreadFlashInfo->PartitionSize,
+          &ThreadFlashInfo->StorageType,
           ThreadFlashInfo->FlashDataBuffer,
           ThreadFlashInfo->FlashNumDataBytes);
 
@@ -1763,6 +1822,40 @@ ReenumeratePartTable (VOID)
   return Status;
 }
 
+/* Parse a "storage_type:partition" arg: update PartitionName in-place,
+ * then resolve to a storage GUID. */
+STATIC EFI_STATUS
+ParseStorageType (IN OUT CHAR16  *PartitionName,
+                  IN     UINT32   PartitionNameMax,
+                  OUT    EFI_GUID *StorageType)
+{
+  CHAR16  Buf[MAX_GPT_NAME_SIZE] = L"";
+  CHAR16 *Token = StrStr (PartitionName, L":");
+  EFI_STATUS Status;
+
+  if (Token) {
+    UINTN PrefixLen = Token - PartitionName;
+    if (!StrnCmp (PartitionName, L"spinor", PrefixLen) ||
+        !StrnCmp (PartitionName, L"emmc",   PrefixLen) ||
+        !StrnCmp (PartitionName, L"ufs",    PrefixLen) ||
+        !StrnCmp (PartitionName, L"nvme",   PrefixLen) ||
+        !StrnCmp (PartitionName, L"nand",   PrefixLen)) {
+      Status = StrnCpyS (Buf, MAX_GPT_NAME_SIZE, PartitionName, PrefixLen);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      UINT32 SuffixLen = StrLen (Token + 1);
+      CopyMem (PartitionName, Token + 1, (SuffixLen + 1) * sizeof (CHAR16));
+    }
+  }
+
+  Status = GetStorageType (StorageType, Buf, Lun);
+  if (EFI_ERROR (Status) ||
+      IsZeroGuid (StorageType)) {
+    return EFI_NOT_FOUND;
+  }
+  return EFI_SUCCESS;
+}
 
 /* Handle Flash Command */
 STATIC VOID
@@ -1787,6 +1880,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   UINT64 PartitionSize = 0;
   UINT32 Ret;
   VirtualAbMergeStatus SnapshotMergeStatus;
+  EFI_GUID StorageType = {0};
 
   ExchangeFlashAndUsbDataBuf ();
   if (mFlashDataBuffer == NULL) {
@@ -1855,7 +1949,13 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
     return;
   }
 
-  /* Find the lun number from input string */
+  /* Parse storage type prefix and resolve GUID */
+  Status = ParseStorageType (PartitionName, ARRAY_SIZE (PartitionName), &StorageType);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Invalid storage type");
+    goto out;
+  }
+
   Token = StrStr (PartitionName, L":");
 
   if (Token) {
@@ -1883,6 +1983,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
         UfsGetSetBootLun (&UfsBootLun, FALSE); /* False = Set */
       }
     } else if (!AsciiStrnCmp (BootDeviceType, "EMMC", AsciiStrLen ("EMMC")) ||
+               !AsciiStrnCmp (BootDeviceType, "SD", AsciiStrLen ("SD")) ||
                !AsciiStrnCmp (BootDeviceType, "NVME", AsciiStrLen ("NVME"))) {
       Lun = NO_LUN;
       LunSet = FALSE;
@@ -1901,6 +2002,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
       }
       Status = HandleRawImgFlash (PartitionName,
                         ARRAY_SIZE (PartitionName),
+                        &StorageType,
                         mFlashDataBuffer, mFlashNumDataBytes);
     }
     else {
@@ -1936,7 +2038,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
       }
     }
 
-    Status = PartitionGetInfo (PartitionName, &BlockIo, &Handle);
+    Status = PartitionGetInfo (PartitionName, &StorageType, &BlockIo, &Handle);
     if (EFI_ERROR (Status)) {
       FastbootFail ("Partition not found");
       goto out;
@@ -1964,6 +2066,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
         StrnCpyS (ThreadFlashInfo->PartitionName, MAX_GPT_NAME_SIZE,
                 PartitionName, ARRAY_SIZE (PartitionName));
         ThreadFlashInfo->PartitionSize = ARRAY_SIZE (PartitionName);
+        CopyGuid (&ThreadFlashInfo->StorageType, &StorageType);
 
         Status = CreateSparseImgFlashThread (ThreadFlashInfo);
       } else {
@@ -1989,6 +2092,7 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
       (PartitionSize <= MaxDownLoadSize)) {
       FlashResult = HandleSparseImgFlash (PartitionName,
                                         ARRAY_SIZE (PartitionName),
+                                        &StorageType,
                                         mFlashDataBuffer, mFlashNumDataBytes);
       IsFlashComplete = TRUE;
       StopUsbTimer ();
@@ -1996,17 +2100,20 @@ CmdFlash (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   } else if (!AsciiStrnCmp (UbiHeader->HdrMagic, UBI_HEADER_MAGIC, 4)) {
     FlashResult = HandleUbiImgFlash (PartitionName,
                                      ARRAY_SIZE (PartitionName),
+                                     &StorageType,
                                      mFlashDataBuffer,
                                      mFlashNumDataBytes);
   } else if (meta_header->magic == META_HEADER_MAGIC) {
 
     FlashResult = HandleMetaImgFlash (PartitionName,
                                       ARRAY_SIZE (PartitionName),
+                                      &StorageType,
                                       mFlashDataBuffer, mFlashNumDataBytes);
   } else {
 
     FlashResult = HandleRawImgFlash (PartitionName,
                                      ARRAY_SIZE (PartitionName),
+                                     &StorageType,
                                      mFlashDataBuffer, mFlashNumDataBytes);
   }
 
@@ -2067,8 +2174,14 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   CHAR16 PartitionName[MAX_GPT_NAME_SIZE];
   CHAR8 EraseResultStr[MAX_RSP_SIZE] = "";
   VirtualAbMergeStatus SnapshotMergeStatus;
+  EFI_GUID StorageType = {0};
 
   WaitForFlashFinished ();
+
+  if (IsSdBootStorage ()) {
+    FastbootFail ("Erase is not supported in SD boot mode");
+    return;
+  }
 
   if (AsciiStrLen (arg) >= MAX_GPT_NAME_SIZE) {
     FastbootFail ("Invalid partition name");
@@ -2076,6 +2189,11 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   }
   AsciiStrToUnicodeStr (arg, PartitionName);
 
+  Status = ParseStorageType (PartitionName, MAX_GPT_NAME_SIZE, &StorageType);
+  if (EFI_ERROR (Status)) {
+    FastbootFail ("Invalid storage type");
+    return;
+  }
 
   if ((GetAVBVersion () == AVB_LE) ||
       ((GetAVBVersion () != AVB_LE) &&
@@ -2145,7 +2263,7 @@ CmdErase (IN CONST CHAR8 *arg, IN VOID *data, IN UINT32 sz)
   // Build output string
   UnicodeSPrint (OutputString, sizeof (OutputString),
                  L"Erasing partition %s\r\n", PartitionName);
-  Status = FastbootErasePartition (PartitionName);
+  Status = FastbootErasePartition (PartitionName, &StorageType);
   if (EFI_ERROR (Status)) {
     FastbootFail ("Check device console.");
     DEBUG ((EFI_D_ERROR, "Couldn't erase image:  %r\n", Status));
@@ -3865,6 +3983,7 @@ AcceptCmd (IN UINT64 Size, IN CHAR8 *Data)
 
 STATIC VOID
 CheckPartitionFsSignature (IN CHAR16 *PartName,
+                           IN EFI_GUID *StorageType,
                            OUT FS_SIGNATURE *FsSignature)
 {
   EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
@@ -3877,7 +3996,7 @@ CheckPartitionFsSignature (IN CHAR16 *PartName,
 
   *FsSignature = UNKNOWN_FS_SIGNATURE;
 
-  Status = PartitionGetInfo (PartName, &BlockIo, &Handle);
+  Status = PartitionGetInfo (PartName, StorageType, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS) {
     DEBUG ((EFI_D_ERROR, "Failed to Info for %s partition\n", PartName));
     return;
@@ -3924,7 +4043,9 @@ CheckPartitionFsSignature (IN CHAR16 *PartName,
 }
 
 STATIC EFI_STATUS
-GetPartitionType (IN CHAR16 *PartName, OUT CHAR8 * PartType)
+GetPartitionType (IN CHAR16 *PartName,
+                  OUT CHAR8 *PartType,
+                  IN EFI_GUID *StorageType)
 {
   UINT32 LoopCounter;
   CHAR8 AsciiPartName[MAX_GET_VAR_NAME_SIZE];
@@ -3948,7 +4069,7 @@ GetPartitionType (IN CHAR16 *PartName, OUT CHAR8 * PartType)
                           part_info[LoopCounter].part_name,
                           AsciiStrLen (part_info[LoopCounter].part_name))) {
       /* Check filesystem type present on partition */
-      CheckPartitionFsSignature (PartName, &FsSignature);
+      CheckPartitionFsSignature (PartName, StorageType, &FsSignature);
       switch (FsSignature) {
         case EXT_FS_SIGNATURE:
           AsciiStrnCpyS (PartType, MAX_GET_VAR_NAME_SIZE, EXT_FS_STR,
@@ -3970,14 +4091,16 @@ GetPartitionType (IN CHAR16 *PartName, OUT CHAR8 * PartType)
 }
 
 STATIC EFI_STATUS
-GetPartitionSizeViaName (IN CHAR16 *PartName, OUT CHAR8 * PartSize)
+GetPartitionSizeViaName (IN CHAR16 *PartName,
+                         OUT CHAR8 *PartSize,
+                         IN EFI_GUID *StorageType)
 {
   EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
   EFI_HANDLE *Handle = NULL;
   EFI_STATUS Status = EFI_INVALID_PARAMETER;
   UINT64 PartitionSize;
 
-  Status = PartitionGetInfo (PartName, &BlockIo, &Handle);
+  Status = PartitionGetInfo (PartName, StorageType, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS) {
     return Status;
   }
@@ -4038,7 +4161,8 @@ PublishGetVarPartitionInfo (
     if (!EFI_ERROR (Status)) {
       Status = GetPartitionSizeViaName (
                             PartitionNameUniCode,
-                            PublishedPartInfo[PtnLoopCount].size_response);
+                            PublishedPartInfo[PtnLoopCount].size_response,
+                            &PtnEntries[PtnLoopCount].StorageType);
       if (Status == EFI_SUCCESS) {
         PublishSize = TRUE;
       }
@@ -4056,7 +4180,8 @@ PublishGetVarPartitionInfo (
     if (!EFI_ERROR (Status)) {
       Status = GetPartitionType (
                             PartitionNameUniCode,
-                            PublishedPartInfo[PtnLoopCount].type_response);
+                            PublishedPartInfo[PtnLoopCount].type_response,
+                            &PtnEntries[PtnLoopCount].StorageType);
       if (Status == EFI_SUCCESS) {
         PublishType = TRUE;
       }
@@ -4091,7 +4216,7 @@ ReadAllowUnlockValue (UINT32 *IsAllowUnlock)
   EFI_HANDLE *Handle = NULL;
   UINT8 *Buffer;
 
-  Status = PartitionGetInfo ((CHAR16 *)L"frp", &BlockIo, &Handle);
+  Status = PartitionGetInfo ((CHAR16 *)L"frp", NULL, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS)
     return Status;
 
