@@ -6,6 +6,7 @@ export SIGN_ABL_IMAGE := ${SIGN_ABL_IMAGE}
 ifeq ($(BUILD_NATIVE_AARCH64),true)
 	export VERIFIED_BOOT := 0
 	export VERIFIED_BOOT_LE := false
+	export VERIFIED_BOOT_LE_ARB := false
 	export ENABLE_LE_VARIANT := false
 	export ENABLE_FSP_WRAP_KEY_FEATURE := false
 	export VERITY_LE := false
@@ -77,8 +78,8 @@ ABL_FV_IMG := $(BUILD_ROOT)/FV/abl.fv
 ABL_FV_ELF := $(BOOTLOADER_OUT)/../../unsigned_abl.elf
 SHELL:=/bin/bash
 
-# Override toolchain for echo
-ifeq ($(BOOTLOADER_PLATFORM), echo)
+# Override toolchain when the GCC toolchain build is enabled
+ifeq ($(GCC_ENABLE), 1)
 TARGET_TOOLS := GCC$(TOOLCHAIN_GCC_MAJOR)
 TARGET := DEBUG
 BUILD_ROOT := $(ABL_OUT)/$(TARGET)_$(TARGET_TOOLS)
@@ -89,21 +90,33 @@ ABL_FV_ELF := $(BOOTLOADER_OUT)/../../unsigned_abl.elf
 SHELL:=/bin/bash
 endif
 
-EDK_TOOLS_SRC_FILE := $(shell find $(EDK_TOOLS) -name "*" -type f)
 EDK_TOOLS_PATH_MARK_FILE := $(ABL_OUT)/BaseTools_Mark
 EDK_TOOLS_GENERATE_CLEAN := $(ABL_OUT)/BaseTools_Clean
+EDK_TOOLS_BUILT_MARK := $(ABL_OUT)/.BaseTools_built
+EDK_TOOLS_CACHE_KEY  := MAKEPATH=$(MAKEPATH);PREBUILT_HOST_TOOLS=$(PREBUILT_HOST_TOOLS);CC=$(CC);CFLAGS=$(CFLAGS)
 export TARGET_EDK_TOOLS_BIN := $(ABL_OUT)/Source/C/bin
 
 define edk_tools_generate
   mkdir -p $(ABL_OUT)/Scripts
   cp -rf $(EDK_TOOLS)/Scripts/GccBase.lds $(ABL_OUT)/Scripts
 
-  (. ./edksetup.sh BaseTools && \
-  $(MAKEPATH)make -C $(EDK_TOOLS) $(PREBUILT_HOST_TOOLS) -j1)
-
-  mkdir -p $(TARGET_EDK_TOOLS_BIN)
-  cp -rf $(EDK_TOOLS_BIN)/* $(TARGET_EDK_TOOLS_BIN)
-  touch $(EDK_TOOLS_PATH_MARK_FILE)
+  ( \
+    LOCKDIR="$(EDK_TOOLS)/.build.lock.d"; \
+    trap 'rmdir "$$LOCKDIR" 2>/dev/null' EXIT INT TERM; \
+    while ! mkdir "$$LOCKDIR" 2>/dev/null; do sleep 0.2; done; \
+    . ./edksetup.sh BaseTools && \
+    if [ ! -f $(EDK_TOOLS_BUILT_MARK) ] || [ ! -d $(EDK_TOOLS_BIN) ] || \
+       [ "$$(cat $(EDK_TOOLS_BUILT_MARK) 2>/dev/null)" != "$(EDK_TOOLS_CACHE_KEY)" ] || \
+       find $(EDK_TOOLS) -type f ! -name "*.d" ! -name "*.o" ! -name "*.a" ! -name "*.tmp" ! -name "*.pyc" -newer $(EDK_TOOLS_BUILT_MARK) | grep -q .; then \
+      $(MAKEPATH)make -C $(EDK_TOOLS) $(PREBUILT_HOST_TOOLS) -j1 && \
+      printf '%s' "$(EDK_TOOLS_CACHE_KEY)" > $(EDK_TOOLS_BUILT_MARK) && \
+      touch $(EDK_TOOLS_PATH_MARK_FILE) && \
+      rm -f $(ABL_FV_IMG); \
+    fi && \
+    mkdir -p $(TARGET_EDK_TOOLS_BIN) && \
+    cp -rf $(EDK_TOOLS_BIN)/* $(TARGET_EDK_TOOLS_BIN) && \
+    find $(EDK_TOOLS)/Source/C \( -name '*.o' -o -name '*.d' \) -delete \
+  )
 endef
 
 # Secure signing implementation for standalone native building
@@ -289,6 +302,12 @@ else
         ENABLE_LV_ATOMIC_AB := 0
 endif
 
+ifeq ($(VERIFIED_BOOT_LE_ARB), 1)
+        VERIFIED_BOOT_LE_ARB := 1
+else
+        VERIFIED_BOOT_LE_ARB := 0
+endif
+
 ifeq ($(EARLY_ETH_ENABLED), 1)
 	EARLY_ETH_ENABLED := 1
 else
@@ -415,7 +434,8 @@ ifeq "$(CLANG_NEED_EXTRA_DLINK_FLAGS)" "true"
 	export CLANG_EXTRA_DLINK_FLAGS := -Wl,--no-relax -Wl,--apply-dynamic-relocs
 endif
 
-.PHONY: all cleanall srpm
+.PHONY: all cleanall srpm FORCE
+FORCE:
 
 all: ABL_FV_ELF
 	$(call validate-cum-sign)
@@ -424,12 +444,12 @@ cleanall:
 	@. ./edksetup.sh BaseTools && \
 	build -p $(WORKSPACE)/QcomModulePkg/QcomModulePkg.dsc -a $(ARCHITECTURE) -t $(TARGET_TOOLS) -b $(TARGET) -j build_modulepkg.log cleanall
 	rm -rf $(WORKSPACE)/QcomModulePkg/Bin64
-	rm -rf $(TARGET_EDK_TOOLS_BIN)
+	rm -rf $(TARGET_EDK_TOOLS_BIN) $(EDK_TOOLS_PATH_MARK_FILE) $(EDK_TOOLS_BUILT_MARK)
 
-$(EDK_TOOLS_PATH_MARK_FILE): $(EDK_TOOLS_SRC_FILE)
+$(EDK_TOOLS_PATH_MARK_FILE): FORCE
 	@$(call edk_tools_generate)
 
-ABL_FV_IMG: $(EDK_TOOLS_PATH_MARK_FILE)
+ABL_FV_IMG: FORCE | $(EDK_TOOLS_PATH_MARK_FILE)
 	@. ./edksetup.sh BaseTools && \
 	build -p $(WORKSPACE)/QcomModulePkg/QcomModulePkg.dsc \
 	-a $(ARCHITECTURE) \
@@ -437,6 +457,7 @@ ABL_FV_IMG: $(EDK_TOOLS_PATH_MARK_FILE)
 	-b $(TARGET) \
 	-D ABL_OUT_DIR=$(ABL_OUT) \
 	-D VERIFIED_BOOT_LE=$(VERIFIED_BOOT_LE) \
+	-D VERIFIED_BOOT_LE_ARB=$(VERIFIED_BOOT_LE_ARB) \
 	-D FORCE_NO_PIE=$(FORCE_NO_PIE) \
 	-D VERIFIED_BOOT_ENABLED=$(VERIFIED_BOOT_ENABLED) \
 	-D PVM_SKIP_DTBO=$(PVM_SKIP_DTBO) \
@@ -496,13 +517,12 @@ ABL_FV_IMG: $(EDK_TOOLS_PATH_MARK_FILE)
 	cp $(BUILD_ROOT)/FV/FVMAIN_COMPACT.Fv $(ABL_FV_IMG)
 
 $(EDK_TOOLS_GENERATE_CLEAN): $(EDK_TOOLS_PATH_MARK_FILE)
-	@$(MAKEPATH)make -C $(BUILDDIR)/BaseTools/Source/C clean > /dev/null
 	touch $(EDK_TOOLS_GENERATE_CLEAN)
 
 BASETOOLS_CLEAN: ABL_FV_IMG
 	@rm -rf $(BUILDDIR)/Conf/BuildEnv.sh
 
-ABL_FV_ELF: BASETOOLS_CLEAN $(EDK_TOOLS_GENERATE_CLEAN)
+ABL_FV_ELF: BASETOOLS_CLEAN | $(EDK_TOOLS_GENERATE_CLEAN)
 	python3 $(WORKSPACE)/QcomModulePkg/Tools/image_header.py $(ABL_FV_IMG) $(ABL_FV_ELF) $(LOAD_ADDRESS) elf 32 nohash
 
 srpm:
