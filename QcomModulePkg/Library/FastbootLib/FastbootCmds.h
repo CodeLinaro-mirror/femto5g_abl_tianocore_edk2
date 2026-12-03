@@ -123,6 +123,7 @@ typedef struct _FASTBOOT_VAR {
   struct _FASTBOOT_VAR *next;
   CONST CHAR8 *name;
   CONST CHAR8 *value;
+  EFI_GUID StorageType;
 } FASTBOOT_VAR;
 
 /* Partition info fastboot variable */

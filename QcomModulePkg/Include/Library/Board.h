@@ -65,6 +65,7 @@ typedef enum {
   NVME = 3,
   VBLK = 4,
   SDC = 5,
+  SPINOR = 6,
   UNKNOWN,
 } MemCardType;
 
@@ -143,4 +144,5 @@ EFI_STATUS BoardDdrType (UINT32 *Type);
 UINT32 BoardPlatformHlosSubType (VOID);
 VOID BoardSoftSku (EFI_SOFT_SKU_ID *SkuId);
 UINT32 BoardSoftSkuId (VOID);
+EFI_STATUS GetStorageType (EFI_GUID *StorageGuid, CHAR16 *StorageName, INT32 Lun);
 #endif
