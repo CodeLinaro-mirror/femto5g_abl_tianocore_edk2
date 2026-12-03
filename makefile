@@ -78,8 +78,8 @@ ABL_FV_IMG := $(BUILD_ROOT)/FV/abl.fv
 ABL_FV_ELF := $(BOOTLOADER_OUT)/../../unsigned_abl.elf
 SHELL:=/bin/bash
 
-# Override toolchain for echo
-ifeq ($(BOOTLOADER_PLATFORM), echo)
+# Override toolchain when the GCC toolchain build is enabled
+ifeq ($(GCC_ENABLE), 1)
 TARGET_TOOLS := GCC$(TOOLCHAIN_GCC_MAJOR)
 TARGET := DEBUG
 BUILD_ROOT := $(ABL_OUT)/$(TARGET)_$(TARGET_TOOLS)
