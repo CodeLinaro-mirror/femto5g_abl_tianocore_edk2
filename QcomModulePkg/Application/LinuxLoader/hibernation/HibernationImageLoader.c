@@ -322,13 +322,22 @@ static VOID InitKernelPfnIterator (UINT64 *Array)
 static INT32 FindNextAvailableBlock (struct KernelPfnIterator *Iter)
 {
         UINT32 AvailablePfns;
+        static BOOLEAN IndexMaxedOutPrinted = FALSE;
 
         do {
                 UINT64 CurPfn, NextPfn;
                 Iter->CurIndex++;
                 if (Iter->CurIndex >= Iter->MaxIndex) {
+<<<<<<< TARGET BRANCH (d811ca Merge 49f0f4d7727af14e453292300255aaf984cdabb7 on remote bra)
                         //BUG ("index maxed out. Line %d\n", __LINE__);
                 }
+=======
+			if (!IndexMaxedOutPrinted) {
+				IndexMaxedOutPrinted = TRUE;
+				DEBUG((EFI_D_ERROR, "index maxed out. Line %d\n", __LINE__));
+			}
+		}
+>>>>>>> SOURCE BRANCH (956c4a Merge "edk2: Avoid crash on index overflow by logging once")
                 CurPfn = Iter->PfnArray[Iter->CurIndex];
                 NextPfn = Iter->PfnArray[Iter->CurIndex + 1];
                 AvailablePfns = NextPfn - CurPfn - 1;
