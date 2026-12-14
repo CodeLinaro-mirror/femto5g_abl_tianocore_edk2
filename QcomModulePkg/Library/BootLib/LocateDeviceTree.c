@@ -892,6 +892,9 @@ ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
   UINT32 Idx;
   UINT32 PmicEntCount;
   UINT32 MsmDataCount;
+  UINT32 BoardDataCount;
+  DtInfo BoardBaseInfo;
+  EFI_STATUS BoardStatus = EFI_NOT_FOUND;
   PmicIdInfo BestPmicInfo;
   BOOLEAN FindBestMatch = FALSE;
   DtInfo TempDtbInfo = *CurDtbInfo;
@@ -956,7 +959,31 @@ ReadDtbFindMatch (DtInfo *CurDtbInfo, DtInfo *BestDtbInfo, UINT32 ExactMatch)
      * dtb vs Board*/
   BoardProp = (CONST CHAR8 *)fdt_getprop (Dtb, RootOffset, "qcom,board-id",
                                           &LenBoardId);
-  Status = GetBoardMatchDtb (CurDtbInfo, BoardProp, LenBoardId);
+  BoardBaseInfo = *CurDtbInfo;
+  BoardDataCount = 1;
+  if (BoardProp && (LenBoardId > 0) && (!(LenBoardId % BOARD_ID_SIZE))) {
+    BoardDataCount = (LenBoardId / BOARD_ID_SIZE);
+  }
+
+  for (Idx = 0; Idx < BoardDataCount; Idx++) {
+    *CurDtbInfo = BoardBaseInfo;
+    Status = GetBoardMatchDtb (CurDtbInfo, BoardProp, LenBoardId);
+    if (Status == EFI_SUCCESS &&
+        (BoardStatus != EFI_SUCCESS ||
+         CurDtbInfo->DtMatchVal > TempDtbInfo.DtMatchVal)) {
+      TempDtbInfo = *CurDtbInfo;
+      BoardStatus = EFI_SUCCESS;
+    }
+    if (BoardDataCount > 1) {
+      LenBoardId -= BOARD_ID_SIZE;
+      BoardProp += BOARD_ID_SIZE;
+    }
+  }
+
+  if (BoardStatus == EFI_SUCCESS) {
+    *CurDtbInfo = TempDtbInfo;
+  }
+  Status = BoardStatus;
   if (Status != EFI_SUCCESS) {
     DEBUG ((EFI_D_VERBOSE, "Board dt prop search failed.\n"));
     goto cleanup;
