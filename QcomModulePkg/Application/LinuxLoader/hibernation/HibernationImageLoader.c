@@ -541,7 +541,7 @@ static INT32 VerifySwapPartition (VOID)
         EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
         EFI_HANDLE *Handle = NULL;
 
-        Status = PartitionGetInfo (SWAP_PARTITION_NAME, &BlockIo, &Handle);
+        Status = PartitionGetInfo (SWAP_PARTITION_NAME, NULL, &BlockIo, &Handle);
         if (Status != EFI_SUCCESS) {
                 return Status;
         }

@@ -27,11 +27,9 @@
 */
 
 /*
- *  Changes from Qualcomm Innovation Center are provided under the following
- *  license:
- *  Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved.
- *
- *  SPDX-License-Identifier: BSD-3-Clause-Clear.
+ * Changes from Qualcomm Technologies, Inc. are provided under the following license:
+ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+ * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 
 #include <Uefi.h>
@@ -61,6 +59,7 @@ static struct UsbQtiPartInfo *UsbQtiPartInfoPtr;
 static struct UsbQtiPartition UsbQtiPartitionDetails;
 
 EFI_STATUS PartitionGetInfo (IN CHAR16 *PartitionName,
+                             IN EFI_GUID *StorageType,
                              OUT EFI_BLOCK_IO_PROTOCOL **BlockIo,
                              OUT EFI_HANDLE **Handle);
 /* Parse USB Product ID information for usb composition partition */
@@ -108,7 +107,7 @@ VerifyUsbQtiCompPartition (VOID)
   EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
   EFI_HANDLE *Handle = NULL;
 
-  Status = PartitionGetInfo (USB_COMPOSITION_PARTITION_NAME, &BlockIo, &Handle);
+  Status = PartitionGetInfo (USB_COMPOSITION_PARTITION_NAME, NULL, &BlockIo, &Handle);
   if (Status != EFI_SUCCESS) {
     DEBUG ((EFI_D_ERROR, "usb_qti partition doesn't exist\n"));
     return Status;
